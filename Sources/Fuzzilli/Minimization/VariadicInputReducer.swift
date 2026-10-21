@@ -28,9 +28,7 @@ struct VariadicInputReducer: Reducer {
                 let newOp: Operation
                 switch instr.op.opcode {
                 case .createArray(let op):
-                    newOp = CreateArray(
-                        numInitialValues: op.numInitialValues - 1,
-                        elementGroupName: op.elementGroupName)
+                    newOp = CreateArray(numInitialValues: op.numInitialValues - 1)
                 case .createArrayWithSpread(let op):
                     newOp = CreateArrayWithSpread(spreads: op.spreads.dropLast())
                 case .callFunction(let op):
@@ -128,10 +126,7 @@ struct VariadicInputReducer: Reducer {
                 case .exportVariables(let op):
                     newOp = ExportVariables(exportNames: op.exportNames.dropLast())
                 case .createMap(let op):
-                    newOp = CreateMap(
-                        numInitialValues: op.numInitialValues - 1,
-                        keyGroupName: op.keyGroupName,
-                        valueGroupName: op.valueGroupName)
+                    newOp = CreateMap(numInitialValues: op.numInitialValues - 1)
                 case .wasmArrayNewFixed(let op):
                     newOp = WasmArrayNewFixed(size: op.size - 1)
                 default:
@@ -139,7 +134,7 @@ struct VariadicInputReducer: Reducer {
                 }
 
                 let inouts = instr.inputs.dropLast() + instr.outputs + instr.innerOutputs
-                instr = Instruction(newOp, inouts: inouts, flags: instr.flags)
+                instr = Instruction(newOp, inouts: inouts)
             } while helper.tryReplacing(instructionAt: index, with: instr)
         }
     }

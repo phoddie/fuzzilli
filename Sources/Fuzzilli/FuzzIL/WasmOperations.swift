@@ -1023,6 +1023,7 @@ final class WasmTableInit: WasmOperation {
     override var opcode: Opcode { .wasmTableInit(self) }
 
     init() {
+        // The inputs are the element segment, the table, the table offset, the element segment offset, and the number of elements to update.
         super.init(
             numInputs: 5, numOutputs: 0, requiredContext: [.wasmFunction])
     }
@@ -1032,8 +1033,19 @@ final class WasmTableCopy: WasmOperation {
     override var opcode: Opcode { .wasmTableCopy(self) }
 
     init() {
+        // The inputs are the destination table, the source table, the destination offset, the source offset, and the number of elements to copy.
         super.init(
             numInputs: 5, numOutputs: 0, requiredContext: [.wasmFunction])
+    }
+}
+
+final class WasmTableFill: WasmOperation {
+    override var opcode: Opcode { .wasmTableFill(self) }
+
+    init() {
+        // The inputs are the table, the table offset, the element value to set, and the number of elements to update.
+        super.init(
+            numInputs: 4, numOutputs: 0, requiredContext: [.wasmFunction])
     }
 }
 
@@ -1154,9 +1166,9 @@ final class WasmCallRef: WasmOperation {
     override var opcode: Opcode { .wasmCallRef(self) }
 
     init(parameterCount: Int, outputCount: Int) {
-        // The inputs are the function reference and the function arguments.
+        // The inputs are the function arguments and the function reference.
         super.init(
-            numInputs: 1 + parameterCount, numOutputs: outputCount, requiredContext: [.wasmFunction]
+            numInputs: parameterCount + 1, numOutputs: outputCount, requiredContext: [.wasmFunction]
         )
     }
 
@@ -1167,9 +1179,9 @@ final class WasmReturnCallRef: WasmOperation {
     override var opcode: Opcode { .wasmReturnCallRef(self) }
 
     init(parameterCount: Int) {
-        // The inputs are the function reference and the function arguments.
+        // The inputs are the function arguments and the function reference.
         super.init(
-            numInputs: 1 + parameterCount, numOutputs: 0, attributes: [.isJump],
+            numInputs: parameterCount + 1, numOutputs: 0, attributes: [.isJump],
             requiredContext: [.wasmFunction])
     }
 
@@ -2058,6 +2070,16 @@ public enum WasmSimd128IntegerUnOpKind: Int, CaseIterable {
         case .relaxed_trunc_f64x2_u_zero: return shape == .i32x4
         }
     }
+
+    func outputType() -> ILType {
+        switch self {
+        case .all_true, .bitmask:
+            // Tests and bitmasks produce a boolean i32 result.
+            return .wasmi32
+        default:
+            return .wasmSimd128
+        }
+    }
 }
 
 final class WasmSimd128IntegerUnOp: WasmOperation {
@@ -2551,6 +2573,24 @@ final class WasmArrayNewDefault: WasmOperation {
 
     init() {
         super.init(numInputs: 2, numOutputs: 1, requiredContext: [.wasmFunction])
+    }
+}
+
+final class WasmArrayNewData: WasmOperation {
+    override var opcode: Opcode { .wasmArrayNewData(self) }
+
+    init() {
+        // The inputs are the array type, the data segment, the data segment offset, and the array size.
+        super.init(numInputs: 4, numOutputs: 1, requiredContext: [.wasmFunction])
+    }
+}
+
+final class WasmArrayNewElem: WasmOperation {
+    override var opcode: Opcode { .wasmArrayNewElem(self) }
+
+    init() {
+        // The inputs are the array type, the element segment, the element segment offset, and the array size.
+        super.init(numInputs: 4, numOutputs: 1, requiredContext: [.wasmFunction])
     }
 }
 

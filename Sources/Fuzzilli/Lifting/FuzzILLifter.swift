@@ -405,10 +405,9 @@ public class FuzzILLifter: Lifter {
             w.decreaseIndentionLevel()
             w.emit("EndClassDefinition")
 
-        case .createArray(let op):
+        case .createArray:
             let elems = instr.inputs.map(lift).joined(separator: ", ")
-            let group = op.elementGroupName != nil ? " [\(op.elementGroupName!)]" : ""
-            w.emit("\(output()) <- CreateArray\(group) [\(elems)]")
+            w.emit("\(output()) <- CreateArray [\(elems)]")
 
         case .createIntArray(let op):
             w.emit("\(instr.output) <- CreateIntArray \(op.values)")
@@ -993,17 +992,9 @@ public class FuzzILLifter: Lifter {
         case .loadNewTarget:
             w.emit("\(output()) <- LoadNewTarget")
 
-        case .createMap(let op):
+        case .createMap:
             let elems = instr.inputs.map(lift).joined(separator: ", ")
-            var groupStr = ""
-            if let keyGroup = op.keyGroupName, let valueGroup = op.valueGroupName {
-                groupStr = " [\(keyGroup) => \(valueGroup)]"
-            } else if let keyGroup = op.keyGroupName {
-                groupStr = " [\(keyGroup) => _]"
-            } else if let valueGroup = op.valueGroupName {
-                groupStr = " [_ => \(valueGroup)]"
-            }
-            w.emit("\(output()) <- CreateMap\(groupStr) [\(elems)]")
+            w.emit("\(output()) <- CreateMap [\(elems)]")
 
         case .beginWasmModule:
             w.emit("BeginWasmModule")
@@ -1099,6 +1090,9 @@ public class FuzzILLifter: Lifter {
 
         case .wasmTableCopy:
             w.emit("WasmTableCopy \(input(0)), \(input(1)), \(input(2)), \(input(3)), \(input(4))")
+
+        case .wasmTableFill:
+            w.emit("WasmTableFill \(input(0)), \(input(1)), \(input(2)), \(input(3))")
 
         case .wasmDefineMemory(let op):
             assert(op.wasmMemory.isWasmMemoryType)
@@ -1725,6 +1719,16 @@ public class FuzzILLifter: Lifter {
         case .wasmArrayNewDefault(_):
             w.emit("\(output()) <- WasmArrayNewDefault [\(input(0)), \(input(1))]")
 
+        case .wasmArrayNewData(_):
+            w.emit(
+                "\(output()) <- WasmArrayNewData [\(input(0)), \(input(1)), \(input(2)), \(input(3))]"
+            )
+
+        case .wasmArrayNewElem(_):
+            w.emit(
+                "\(output()) <- WasmArrayNewElem [\(input(0)), \(input(1)), \(input(2)), \(input(3))]"
+            )
+
         case .wasmArrayLen(_):
             w.emit("\(output()) <- WasmArrayLen \(input(0))")
 
@@ -1999,7 +2003,7 @@ public class FuzzILLifter: Lifter {
             return "\(obj).\(s)"
         case .privateProperty(let s):
             let obj = lift(inputIterator.val.next()!)
-            return "\(obj).\(s)"
+            return "\(obj).#\(s)"
         case .element(let i):
             let obj = lift(inputIterator.val.next()!)
             return "\(obj)[\(i)]"

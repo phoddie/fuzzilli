@@ -25,8 +25,6 @@ public struct JSTyper: Analyzer {
     // The current state
     private var state = AnalyzerState()
 
-    private var defUseAnalyzer: DefUseAnalyzer
-
     // Parameter types for subroutines defined in the analyzed program.
     // These are keyed by the index of the start of the subroutine definition.
     private var signatures = [Int: ParameterList]()
@@ -50,43 +48,14 @@ public struct JSTyper: Analyzer {
     /// This tracks program local object groups (WasmModules, JS Classes and Object literals).
     private var dynamicObjectGroupManager = ObjectGroupManager()
 
+    /// The imports and definitions of the Wasm module that is currently being analyzed.
+    private var activeWasmModuleInterface = WasmModuleInterface()
+
     private var seenExports: [(String, Variable)] = []
 
     public class ObjectGroupManager {
         /// The finalized object groups that we can query through the Typer.
         var finalizedObjectGroups = [ObjectGroup]()
-
-        struct SeenWasmVariables {
-            var globalImports: [Variable] = []
-            var globalDefines: [Variable] = []
-            var tableImports: [Variable] = []
-            var tableDefines: [Variable] = []
-            var tagImports: [Variable] = []
-            var tagDefines: [Variable] = []
-            var memoryImports: [Variable] = []
-            var memoryDefines: [Variable] = []
-            // For function imports we also need to discriminate on their signature as we can have multiple different callsites with different Signatures for a single function outside of Wasm.
-            var functionImports: [(Variable, Signature)] = []
-            var functionDefines: [Variable] = []
-
-            var globals: [Variable] {
-                return globalImports + globalDefines
-            }
-
-            var tables: [Variable] {
-                return tableImports + tableDefines
-            }
-
-            var tags: [Variable] {
-                return tagImports + tagDefines
-            }
-
-            var memories: [Variable] {
-                return memoryImports + memoryDefines
-            }
-        }
-
-        var seenWasmVars = SeenWasmVariables()
 
         public var top: ObjectGroup {
             return activeObjectGroups.top
@@ -161,8 +130,6 @@ public struct JSTyper: Analyzer {
             addProperty(propertyName: "exports")
             updatePropertyType(propertyName: "exports", type: exportsInstanceType)
 
-            // Clear the seenWasmVariables
-            seenWasmVars = SeenWasmVariables()
             return finalize()
         }
 
@@ -301,125 +268,6 @@ public struct JSTyper: Analyzer {
             activeClasses.top.objectGroup.instanceType = newType
         }
 
-        // For all of the functions below the following holds which is why we can check the required context on an instruction.
-        //
-        // module A {
-        //   globalA = ...                                <- goes out of scope.
-        // }
-        //
-        // globalA = loadProperty "wg0" moduleA.exports   <- Source of the global is here now.
-        //
-        // module B {
-        //   functionA = {
-        //     WasmGlobalGet input=globalA                <- globalA seems to come from "JS"
-        //    }
-        // }
-        //
-        // This works because the definition of the import is always the result of
-        // a "getProperty" instruction in JS. In a way it is similar to the TypeGroups.
-        // globalA ceases to exist after module A ends, yet we can access it through the getProperty instruction,
-        // as such "defined in Wasm" (i.e. requiredContext contains wasm) below means "defined in this module".
-        // This is a feature as the module doesn't care as these imports always have to come from JS.
-
-        public func addWasmFunction(
-            withSignature signature: Signature, forDefinition instr: Instruction,
-            forVariable variable: Variable
-        ) {
-            // The instruction might have multiple outputs, i.e. a DestructObject, which is why we cannot know which output variable the correct one is.
-
-            let haveFunction =
-                seenWasmVars.functionImports.contains(where: {
-                    $0.0 == variable && $0.1 == signature
-                }) || seenWasmVars.functionDefines.contains(variable)
-
-            if !haveFunction {
-                if instr.op.requiredContext.inWasm {
-                    let methodName = "w\(seenWasmVars.functionDefines.count)"
-                    seenWasmVars.functionDefines.append(variable)
-                    addMethod(methodName: methodName)
-                    updateMethodSignature(methodName: methodName, signature: signature)
-                } else {
-                    let methodName = "iw\(seenWasmVars.functionImports.count)"
-                    seenWasmVars.functionImports.append((variable, signature))
-                    addMethod(methodName: methodName)
-                    updateMethodSignature(methodName: methodName, signature: signature)
-                }
-            }
-        }
-
-        public func addWasmGlobal(
-            withType type: ILType, forDefinition instr: Instruction, forVariable variable: Variable
-        ) {
-            // The instruction might have multiple outputs, i.e. a DestructObject, which is why we cannot know which output variable the correct one is.
-            // Add this property only if we have not seen it before
-            if !seenWasmVars.globals.contains(variable) {
-                // Check where this global comes from, i.e. if it is imported or internally defined.
-                var propertyName: String
-                if instr.op.requiredContext.inWasm {
-                    propertyName = "wg\(seenWasmVars.globalDefines.count)"
-                    seenWasmVars.globalDefines.append(variable)
-                } else {
-                    propertyName = "iwg\(seenWasmVars.globalImports.count)"
-                    seenWasmVars.globalImports.append(variable)
-                }
-                addProperty(propertyName: propertyName, withType: type)
-            }
-        }
-
-        public func addWasmTable(
-            withType type: ILType, forDefinition instr: Instruction, forVariable variable: Variable
-        ) {
-            // The instruction might have multiple outputs, i.e. a DestructObject, which is why we cannot know which output variable the correct one is.
-            // Add this property only if we have not seen it before
-            var propertyName: String
-            if !seenWasmVars.tables.contains(variable) {
-                if instr.op.requiredContext.inWasm {
-                    propertyName = "wt\(seenWasmVars.tableDefines.count)"
-                    seenWasmVars.tableDefines.append(variable)
-                } else {
-                    propertyName = "iwt\(seenWasmVars.tableImports.count)"
-                    seenWasmVars.tableImports.append(variable)
-                }
-                addProperty(propertyName: propertyName, withType: type)
-            }
-        }
-
-        public func addWasmMemory(
-            withType type: ILType, forDefinition instr: Instruction, forVariable variable: Variable
-        ) {
-            // The instruction might have multiple outputs, i.e. a DestructObject, which is why we cannot know which output variable the correct one is.
-            // Add this property only if we have not seen it before
-            var propertyName: String
-            if !seenWasmVars.memories.contains(variable) {
-                if instr.op.requiredContext.inWasm {
-                    propertyName = "wm\(seenWasmVars.memoryDefines.count)"
-                    seenWasmVars.memoryDefines.append(variable)
-                } else {
-                    propertyName = "iwm\(seenWasmVars.memoryImports.count)"
-                    seenWasmVars.memoryImports.append(variable)
-                }
-                addProperty(propertyName: propertyName, withType: type)
-            }
-        }
-
-        public func addWasmTag(
-            withType type: ILType, forDefinition instr: Instruction, forVariable variable: Variable
-        ) {
-            // The instruction might have multiple outputs, i.e. a DestructObject, which is why we cannot know which output variable the correct one is.
-            // Add this property only if we have not seen it before
-            var propertyName: String
-            if !seenWasmVars.tags.contains(variable) {
-                if instr.op.requiredContext.inWasm {
-                    propertyName = "wex\(seenWasmVars.tagDefines.count)"
-                    seenWasmVars.tagDefines.append(variable)
-                } else {
-                    propertyName = "iwex\(seenWasmVars.tagImports.count)"
-                    seenWasmVars.tagImports.append(variable)
-                }
-                addProperty(propertyName: propertyName, withType: type)
-            }
-        }
-
         public func addMethod(methodName: String) {
             let topGroup = activeObjectGroups.top
             let newType =
@@ -494,13 +342,10 @@ public struct JSTyper: Analyzer {
     // The index of the last instruction that was processed. Just used for debug assertions.
     private var indexOfLastInstruction = -1
 
-    private let isBundle: Bool
-    private let enableCustomDescriptors: Bool
+    let enableCustomDescriptors: Bool
 
-    init(for environ: JavaScriptEnvironment, isBundle: Bool) {
+    init(for environ: JavaScriptEnvironment) {
         self.environment = environ
-        self.isBundle = isBundle
-        self.defUseAnalyzer = DefUseAnalyzer(isBundle: isBundle)
         self.enableCustomDescriptors = Fuzzer.current?.config.enableCustomDescriptors == true
     }
 
@@ -510,19 +355,50 @@ public struct JSTyper: Analyzer {
         signatures.removeAll()
         typeGroups.removeAll()
         wasmTypeDefMap.removeAll()
-        defUseAnalyzer = DefUseAnalyzer(isBundle: isBundle)
         isWithinTypeGroup = false
         dynamicObjectGroupManager = ObjectGroupManager()
+        activeWasmModuleInterface = WasmModuleInterface()
         assert(activeFunctionDefinitions.isEmpty)
         assert(activePendingBundleModule == nil)
         assert(dynamicObjectGroupManager.isEmpty)
         seenExports = []
     }
 
-    private mutating func registerWasmMemoryUse(for memory: Variable) {
-        let definingInstruction = defUseAnalyzer.definition(of: memory)
-        dynamicObjectGroupManager.addWasmMemory(
-            withType: type(of: memory), forDefinition: definingInstruction, forVariable: memory)
+    /// Adds the exports of the given Wasm module to the exports object group of the active module.
+    private func addExports(of interface: WasmModuleInterface) {
+        for export in interface.exports {
+            switch export.kind {
+            case .function:
+                dynamicObjectGroupManager.addMethod(methodName: export.name)
+                dynamicObjectGroupManager.updateMethodSignature(
+                    methodName: export.name, signature: jsSignature(ofExportedFunction: export))
+            case .global, .table, .memory, .tag:
+                dynamicObjectGroupManager.addProperty(
+                    propertyName: export.name, withType: type(of: export.variable))
+            }
+        }
+    }
+
+    /// Returns the signature of an exported Wasm function when it's called from JavaScript.
+    private func jsSignature(ofExportedFunction export: WasmModuleInterface.Export) -> Signature {
+        // A re-exported JavaScript function behaves like a Wasm function with the signature of the
+        // import: its arguments and its result are converted to and from that signature's types.
+        let wasmSignature: WasmSignature?
+        switch export.reexportedImport?.functionSignature {
+        case nil:
+            let functionType = type(of: export.variable)
+            wasmSignature =
+                functionType.isWasmFunctionDef ? functionType.wasmFunctionDefSignature : nil
+        case .wasmSignature(let signature):
+            wasmSignature = signature
+        case .signatureDef(let signatureDef):
+            let signatureType = type(of: signatureDef)
+            wasmSignature =
+                signatureType.isWasmSignatureTypeDef
+                ? signatureType.wasmFunctionSignatureDefSignature : nil
+        }
+        return wasmSignature.map(ProgramBuilder.convertWasmSignatureToJsSignature)
+            ?? .forUnknownFunction
     }
 
     // Array for collecting type changes during instruction execution.
@@ -888,7 +764,6 @@ public struct JSTyper: Analyzer {
     public mutating func analyze(_ instr: Instruction) {
         assert(instr.index == indexOfLastInstruction + 1)
         indexOfLastInstruction += 1
-        defUseAnalyzer.analyze(instr)
 
         // This typer is currently "Outside" of the wasm module, we just type
         // the instructions here such that we can set the type of the module at
@@ -900,6 +775,7 @@ public struct JSTyper: Analyzer {
                 }
             } else {
                 analyzeWasmInstruction(instr)
+                activeWasmModuleInterface.record(instr, typeOf: { [state] in state.type(of: $0) })
             }
         }
 
@@ -916,8 +792,10 @@ public struct JSTyper: Analyzer {
         case .beginWasmModule(_):
             dynamicObjectGroupManager.createNewWasmModule()
         case .endWasmModule(_):
+            addExports(of: activeWasmModuleInterface)
             let instanceType = dynamicObjectGroupManager.finalizeWasmModule()
             setType(of: instr.output, to: instanceType)
+            activeWasmModuleInterface = WasmModuleInterface()
         case .beginBundleModule(_):
             assert(seenExports.isEmpty)
         case .endBundleModule(_):
@@ -1042,15 +920,7 @@ public struct JSTyper: Analyzer {
             .wasmSimdReplaceLane(_):
             setType(of: instr.output, to: .wasmSimd128)
         case .wasmSimd128IntegerUnOp(let op):
-            var outputType: ILType = .wasmSimd128
-            switch op.unOpKind {
-            case .all_true, .bitmask:
-                // Tests and bitmasks produce a boolean i32 result
-                outputType = .wasmi32
-            default:
-                break
-            }
-            setType(of: instr.output, to: outputType)
+            setType(of: instr.output, to: op.unOpKind.outputType())
         case .wasmSimdExtractLane(let op):
             setType(of: instr.output, to: op.kind.laneType())
         case .wasmDefineGlobal(let op):
@@ -1068,8 +938,6 @@ public struct JSTyper: Analyzer {
                 ofGroup: "WasmGlobal", withProperties: ["value"], withMethods: ["valueOf"],
                 withWasmType: WasmGlobalType(
                     valueType: valueType, isMutable: op.isMutable))
-            dynamicObjectGroupManager.addWasmGlobal(
-                withType: type, forDefinition: instr, forVariable: instr.output)
             setType(of: instr.output, to: type)
         case .wasmDefineTable(let op):
             let knownSignatures = instr.inputs.enumerated().filter { $0.offset % 2 == 1 }.map {
@@ -1081,36 +949,12 @@ public struct JSTyper: Analyzer {
                     wasmTableType: WasmTableType(
                         elementType: op.elementType, limits: op.limits, isTable64: op.isTable64,
                         knownEntrySignatures: knownSignatures)))
-            dynamicObjectGroupManager.addWasmTable(
-                withType: type(of: instr.output), forDefinition: instr,
-                forVariable: instr.output)
-            // Also re-export all functions that we now import through the activeElementSection
-            var i = 0
-            while i < instr.inputs.count {
-                let fct = instr.input(i)
-                let definingInstruction = defUseAnalyzer.definition(of: fct)
-                let signature = type(of: instr.input(i + 1)).wasmFunctionSignatureDefSignature
-                // TODO(cffsmith): Once we change the way we track signatures, we should also store the JS Signature here if we have one. The table might contain JS functions but we lose that signature in the entries. Which is why we convert back into JS Signatures here.
-                let jsSignature = ProgramBuilder.convertWasmSignatureToJsSignature(signature)
-                dynamicObjectGroupManager.addWasmFunction(
-                    withSignature: jsSignature, forDefinition: definingInstruction,
-                    forVariable: fct)
-                i += 2
-            }
         case .wasmDefineElementSegment(let op):
             setType(of: instr.output, to: .wasmElementSegment(segmentLength: Int(op.size)))
         case .wasmDropElementSegment(_):
             type(of: instr.input(0)).wasmElementSegmentType!.markAsDropped()
-        case .wasmTableInit(_),
-            .wasmTableCopy(_):
-            let definingInstruction = defUseAnalyzer.definition(of: instr.input(0))
-            dynamicObjectGroupManager.addWasmTable(
-                withType: type(of: instr.input(0)), forDefinition: definingInstruction,
-                forVariable: instr.input(0))
-        // Ignore changed function signatures - it is too hard to reason about them statically.
         case .wasmDefineMemory(let op):
             setType(of: instr.output, to: op.wasmMemory)
-            registerWasmMemoryUse(for: instr.output)
         case .wasmDefineDataSegment(let op):
             setType(of: instr.output, to: .wasmDataSegment(segmentLength: op.segment.count))
         case .wasmDropDataSegment(_):
@@ -1121,20 +965,8 @@ public struct JSTyper: Analyzer {
                 of: instr.output,
                 to: .object(
                     ofGroup: "WasmTag", withWasmType: WasmTagType(signature.parameterTypes)))
-            dynamicObjectGroupManager.addWasmTag(
-                withType: type(of: instr.output), forDefinition: instr,
-                forVariable: instr.output)
-        case .wasmThrow(_):
-            let definingInstruction = defUseAnalyzer.definition(of: instr.input(0))
-            dynamicObjectGroupManager.addWasmTag(
-                withType: type(of: instr.input(0)), forDefinition: definingInstruction,
-                forVariable: instr.input(0))
         case .wasmLoadGlobal(_):
-            let definingInstruction = defUseAnalyzer.definition(of: instr.input(0))
             let globalVarType = type(of: instr.input(0))
-            dynamicObjectGroupManager.addWasmGlobal(
-                withType: globalVarType, forDefinition: definingInstruction,
-                forVariable: instr.input(0))
             if let wasmGlobalType = globalVarType.wasmGlobalType {
                 setType(of: instr.output, to: wasmGlobalType.valueType)
             } else {
@@ -1142,51 +974,23 @@ public struct JSTyper: Analyzer {
                 // We use the error type to avoid crashing on these invalid programs.
                 setType(of: instr.output, to: .error)
             }
-        case .wasmStoreGlobal(_):
-            let definingInstruction = defUseAnalyzer.definition(of: instr.input(0))
-            dynamicObjectGroupManager.addWasmGlobal(
-                withType: type(of: instr.input(0)), forDefinition: definingInstruction,
-                forVariable: instr.input(0))
         case .wasmTableGet(let op):
-            let definingInstruction = defUseAnalyzer.definition(of: instr.input(0))
-            let tableType = type(of: instr.input(0))
-            dynamicObjectGroupManager.addWasmTable(
-                withType: tableType, forDefinition: definingInstruction,
-                forVariable: instr.input(0))
             setType(of: instr.output, to: op.elementType)
-        case .wasmTableSet(_):
-            let definingInstruction = defUseAnalyzer.definition(of: instr.input(0))
-            dynamicObjectGroupManager.addWasmTable(
-                withType: type(of: instr.input(0)), forDefinition: definingInstruction,
-                forVariable: instr.input(0))
         case .wasmTableSize(_),
             .wasmTableGrow(_):
-            let isTable64 = type(of: instr.input(0)).wasmTableType?.isTable64 ?? false
-            let definingInstruction = defUseAnalyzer.definition(of: instr.input(0))
-            dynamicObjectGroupManager.addWasmTable(
-                withType: type(of: instr.input(0)), forDefinition: definingInstruction,
-                forVariable: instr.input(0))
-            setType(of: instr.output, to: isTable64 ? .wasmi64 : .wasmi32)
-        case .wasmMemoryStore(_):
-            registerWasmMemoryUse(for: instr.input(0))
+            let addrType = type(of: instr.input(0)).wasmTableType?.addrType ?? .wasmi32
+            setType(of: instr.output, to: addrType)
         case .wasmMemoryLoad(let op):
-            registerWasmMemoryUse(for: instr.input(0))
             setType(of: instr.output, to: op.loadType.numberType())
         case .wasmAtomicLoad(let op):
-            registerWasmMemoryUse(for: instr.input(0))
             setType(of: instr.output, to: op.loadType.numberType())
-        case .wasmAtomicStore(_):
-            registerWasmMemoryUse(for: instr.input(0))
         case .wasmAtomicRMW(let op):
-            registerWasmMemoryUse(for: instr.input(0))
             setType(of: instr.output, to: op.op.type())
         case .wasmAtomicCmpxchg(let op):
-            registerWasmMemoryUse(for: instr.input(0))
             setType(of: instr.output, to: op.op.type())
         case .wasmMemorySize(_),
             .wasmMemoryGrow(_):
             let isMemory64 = type(of: instr.input(0)).wasmMemoryType?.isMemory64 ?? false
-            registerWasmMemoryUse(for: instr.input(0))
             setType(of: instr.output, to: isMemory64 ? .wasmi64 : .wasmi32)
         case .wasmJsCall(_):
             let wasmSignature = type(of: instr.input(0)).wasmFunctionSignatureDefSignature
@@ -1195,24 +999,18 @@ public struct JSTyper: Analyzer {
             if !sigOutputTypes.isEmpty {
                 setType(of: instr.output, to: sigOutputTypes[0])
             }
-            let definingInstruction = defUseAnalyzer.definition(of: instr.input(1))
-            // Here we query the typer for the signature of the instruction as that is the correct "JS" Signature instead of taking the call-site specific converted wasm signature.
-            dynamicObjectGroupManager.addWasmFunction(
-                withSignature: type(of: instr.input(1)).signature
-                    ?? Signature.forUnknownFunction, forDefinition: definingInstruction,
-                forVariable: instr.input(1))
         case .beginWasmFunction(_):
             let signature = type(of: instr.input(0)).wasmFunctionSignatureDefSignature
             wasmTypeBeginBlock(instr, signature)
         case .endWasmFunction(_):
             let signatureType = type(of: instr.input(0))
-            let signature = signatureType.wasmFunctionSignatureDefSignature
             setType(of: instr.output, to: .wasmFunctionDef(signatureType))
-            dynamicObjectGroupManager.addWasmFunction(
-                withSignature: ProgramBuilder.convertWasmSignatureToJsSignature(signature),
-                forDefinition: instr, forVariable: instr.output)
         case .wasmSelect(_):
-            setType(of: instr.output, to: type(of: instr.input(0)))
+            // Both inputs must share a single encodable Wasm value type (which may fail after cross-module global minimization).
+            let outputType = type(of: instr.input(0)) | type(of: instr.input(1))
+            let isEncodable =
+                outputType.isWasmReferenceType || ILType.wasmNonRefValueTypes.contains(outputType)
+            setType(of: instr.output, to: isEncodable ? outputType : .error)
         case .wasmBeginBlock(_):
             let signature = type(of: instr.input(0)).wasmFunctionSignatureDefSignature
             wasmTypeBeginBlock(instr, signature)
@@ -1247,14 +1045,6 @@ public struct JSTyper: Analyzer {
         case .wasmBeginTryTable(_):
             let signature = type(of: instr.input(0)).wasmFunctionSignatureDefSignature
             wasmTypeBeginBlock(instr, signature)
-            instr.inputs.forEach { input in
-                if type(of: input).isWasmTagType {
-                    let definingInstruction = defUseAnalyzer.definition(of: input)
-                    dynamicObjectGroupManager.addWasmTag(
-                        withType: type(of: input), forDefinition: definingInstruction,
-                        forVariable: input)
-                }
-            }
         case .wasmEndTryTable(_):
             let signature = type(of: instr.input(0)).wasmFunctionSignatureDefSignature
             wasmTypeEndBlock(instr, signature.outputTypes)
@@ -1268,13 +1058,6 @@ public struct JSTyper: Analyzer {
             let blockSignature = type(of: instr.input(0)).wasmFunctionSignatureDefSignature
             // Type the label (used for branch instructions).
             setType(of: instr.innerOutput(0), to: .wasmLabel(blockSignature.outputTypes))
-            // Register the tag (Wasm exception) in the dynamicObjectGroupManager as being used
-            // by this Wasm module.
-            let tag = instr.input(1)
-            let definingInstruction = defUseAnalyzer.definition(of: tag)
-            dynamicObjectGroupManager.addWasmTag(
-                withType: type(of: tag),
-                forDefinition: definingInstruction, forVariable: tag)
             // The second inner output is the exception label which is used for rethrowing the
             // exception with the legacy exception handling proposal. (This is similar to the
             // exnref in the standard exception handling spec.)
@@ -1305,7 +1088,6 @@ public struct JSTyper: Analyzer {
             for (output, outputType) in zip(instr.outputs, signature.outputTypes) {
                 setType(of: output, to: outputType)
             }
-        // We don't need to update the DynamicObjectGroupManager, as all functions that can be called here are .wasmFunctionDef types, this means we have already added them when we saw the EndWasmFunction instruction.
         case .wasmCallIndirect(_):
             let signature = type(of: instr.input(1)).wasmFunctionSignatureDefSignature
             for (output, outputType) in zip(instr.outputs, signature.outputTypes) {
@@ -1327,10 +1109,10 @@ public struct JSTyper: Analyzer {
             for (output, outputType) in zip(instr.outputs, signature.outputTypes) {
                 setType(of: output, to: outputType)
             }
-        // Functions that can be called through a table are also already added by the wasmDefineTable instruction.
-        // No need to analyze this and add them to the DynamicObjectGroupManager.
         case .wasmArrayNewFixed(_),
-            .wasmArrayNewDefault(_):
+            .wasmArrayNewDefault(_),
+            .wasmArrayNewData(_),
+            .wasmArrayNewElem(_):
             setReferenceType(
                 of: instr.output, typeDef: instr.input(0), nullability: false,
                 isExact: enableCustomDescriptors)
@@ -1473,10 +1255,21 @@ public struct JSTyper: Analyzer {
             {
                 setType(of: output, to: parameterType)
             }
-            let refInputIndex = 1 + op.parameterCount
-            if let actualSourceType = type(of: instr.input(refInputIndex)).wasmReferenceType {
-                let sourceTopType = actualSourceType.kind.topType()
-                setType(of: instr.outputs.last!, to: sourceTopType)
+            let refInput = instr.input(1 + op.parameterCount)
+            if let actualSourceType = type(of: refInput).wasmReferenceType,
+                actualSourceType.isAbstract() || tryGetTypeDescription(of: refInput) != nil,
+                let targetRefType = op.targetType.wasmReferenceType
+            {
+                let fallthroughType: ILType
+                if enableCustomDescriptors {
+                    let fallthroughNullability =
+                        actualSourceType.nullability && !targetRefType.nullability
+                    fallthroughType = .wasmRef(
+                        actualSourceType.kind, nullability: fallthroughNullability)
+                } else {
+                    fallthroughType = actualSourceType.kind.topType()
+                }
+                setType(of: instr.outputs.last!, to: fallthroughType)
             } else {
                 setType(of: instr.outputs.last!, to: .error)
             }
@@ -1497,10 +1290,14 @@ public struct JSTyper: Analyzer {
 
             if let actualSourceType,
                 actualSourceType.isAbstract() || tryGetTypeDescription(of: structRef) != nil,
-                descriptorDesc?.describes != nil
+                descriptorDesc?.describes != nil,
+                let targetRefType = op.targetType.wasmReferenceType
             {
-                let sourceTopType = actualSourceType.kind.topType()
-                setType(of: instr.outputs.last!, to: sourceTopType)
+                let fallthroughNullability =
+                    actualSourceType.nullability && !targetRefType.nullability
+                setType(
+                    of: instr.outputs.last!,
+                    to: .wasmRef(actualSourceType.kind, nullability: fallthroughNullability))
             } else {
                 setType(of: instr.outputs.last!, to: .error)
             }
@@ -2515,19 +2312,14 @@ public struct JSTyper: Analyzer {
                 instr.innerOutputs(1...),
                 parameters: inferSubroutineParameterList(of: op, at: instr.index),
                 opParameters: op.parameters)
-        case .createArray(let op):
-            if let elementGroupName = op.elementGroupName {
-                let elementType = self.environment.type(ofGroupOrEnum: elementGroupName)
-                set(instr.output, .createJsArrayType(ofElementType: elementType))
-            } else {
-                let iterableElementType =
-                    instr.inputs.isEmpty
-                    ? .jsAnything
-                    : instr.inputs.reduce(ILType.nothing) {
-                        $0 | self.type(of: $1)
-                    }
-                set(instr.output, .createJsArrayType(ofElementType: iterableElementType))
-            }
+        case .createArray:
+            let iterableElementType =
+                instr.inputs.isEmpty
+                ? .jsAnything
+                : instr.inputs.reduce(ILType.nothing) {
+                    $0 | self.type(of: $1)
+                }
+            set(instr.output, .createJsArrayType(ofElementType: iterableElementType))
 
         case .createArrayWithSpread(let op):
             let iterableElementType =
@@ -3024,14 +2816,16 @@ public struct JSTyper: Analyzer {
                 selfReferences[instr.input(0)] = []
             }
 
-        case .createMap(let op):
-            if let keyGroupName = op.keyGroupName, let valueGroupName = op.valueGroupName {
-                let keyType = self.environment.type(ofGroupOrEnum: keyGroupName)
-                let valueType = self.environment.type(ofGroupOrEnum: valueGroupName)
-                set(instr.output, .createJsMapType(ofKeyType: keyType, ofValueType: valueType))
-            } else {
-                set(instr.output, .jsMap)
-            }
+        case .createMap:
+            // Each input is a [key, value] entry array, so the union of the entries' element
+            // types is the union of all key and value types (which is how jsMap stores them).
+            let entryElementType =
+                instr.inputs.isEmpty
+                ? .jsAnything
+                : instr.inputs.reduce(ILType.nothing) {
+                    $0 | (self.type(of: $1).iterableElementType ?? .jsAnything)
+                }
+            set(instr.output, .createJsMapType(ofEntryElementType: entryElementType))
 
         case .declarePendingBundleModule(let op):
             // We use .jsAnything as the type for the variables which will be exported later - it's hard to decide a better type upfront and those won't technically be true (since we might access a "var" variable before it has its final value).
@@ -3165,7 +2959,12 @@ public struct JSTyper: Analyzer {
             processDestructuring(
                 p, on: sourceVar, isRoot: false, iterator: &iterator,
                 isReassignment: isReassignment)
-        case .property(_), .element(_), .superComputedProperty, .privateProperty:
+        case .property(let propertyName):
+            if isReassignment {
+                let obj = iterator.next()!
+                set(obj, type(of: obj).adding(property: propertyName))
+            }
+        case .element(_), .superComputedProperty, .privateProperty:
             if isReassignment { _ = iterator.next()! }
         case .computedProperty:
             if isReassignment {

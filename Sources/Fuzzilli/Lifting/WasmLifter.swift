@@ -2034,14 +2034,21 @@ public class WasmLifter {
         let actualSourceType = typer.type(of: instr.input(refInputIndex)).wasmReferenceType!
         let targetRefType = targetType.wasmReferenceType!
 
-        // actualSourceType and targetRefType may be nullable or non-nullable independently of each other.
-        // For br_on_cast* to be valid: targetRefType.nullability => actualSourceType.nullability
+        // When custom descriptors are disabled, br_on_cast* requires target <= source (both nullability
+        // and heap type), so we widen the source type immediate to the (nullable) top type of the
+        // hierarchy, e.g., anyref.
+        // Custom descriptors relaxes this to only require the same type hierarchy, allowing us to
+        // use the actual input type as the source type immediate.
         var flags: UInt8 = 0
-        if actualSourceType.nullability || targetRefType.nullability { flags |= 0x01 }
+        if !typer.enableCustomDescriptors || actualSourceType.nullability { flags |= 0x01 }
         if targetRefType.nullability { flags |= 0x02 }
 
-        // To ensure br_on_cast* validation succeeds (target <= source), we use the top type of the hierarchy as the source type.
-        let sourceData = try encodeHeapType(actualSourceType.kind.topType())
+        // When custom descriptors are disabled, we use the top type of the hierarchy as the source type,
+        // in order to ensure br_on_cast* validation succeeds (target <= source).
+        let sourceData =
+            try typer.enableCustomDescriptors
+            ? encodeHeapType(actualSourceType.kind)
+            : encodeHeapType(actualSourceType.kind.topType())
         let targetData =
             isDescriptor
             ? try encodeDescriptorReferenceType(
@@ -2356,6 +2363,9 @@ public class WasmLifter {
             let srcTableIdx = try resolveIdx(ofType: .table, for: wasmInstruction.input(1))
             return Data([0xFC, 0x0e]) + Leb128.unsignedEncode(dstTableIdx)
                 + Leb128.unsignedEncode(srcTableIdx)
+        case .wasmTableFill(_):
+            let tableIdx = try resolveIdx(ofType: .table, for: wasmInstruction.input(0))
+            return Data([0xFC, 0x11]) + Leb128.unsignedEncode(tableIdx)
         case .wasmJsCall(_):
             // We filter first, such that we get the index of functions only.
             let wasmSignature = typer.type(of: wasmInstruction.input(0))
@@ -2528,7 +2538,7 @@ public class WasmLifter {
         case .wasmUnreachable(_):
             return Data([0x00])
         case .wasmSelect(_):
-            return try Data([0x1c, 0x01]) + encodeType(typer.type(of: wasmInstruction.input(0)))
+            return try Data([0x1c, 0x01]) + encodeType(typer.type(of: wasmInstruction.output))
         case .constSimd128(let op):
             return Data([Prefix.Simd.rawValue]) + Leb128.unsignedEncode(12) + Data(op.value)
         case .wasmSimd128IntegerUnOp(let op):
@@ -2713,6 +2723,18 @@ public class WasmLifter {
             let typeDesc = typer.getTypeDescription(of: wasmInstruction.input(0))
             let arrayIndex = Leb128.unsignedEncode(typeDescToIndex[typeDesc]!)
             return Data([Prefix.GC.rawValue, 0x07]) + arrayIndex
+        case .wasmArrayNewData(_):
+            let typeDesc = typer.getTypeDescription(of: wasmInstruction.input(0))
+            let arrayIndex = Leb128.unsignedEncode(typeDescToIndex[typeDesc]!)
+            let dataSegmentIdx = resolveDataSegmentIdx(for: wasmInstruction.input(1))
+            return Data([Prefix.GC.rawValue, 0x09]) + arrayIndex
+                + Leb128.unsignedEncode(dataSegmentIdx)
+        case .wasmArrayNewElem(_):
+            let typeDesc = typer.getTypeDescription(of: wasmInstruction.input(0))
+            let arrayIndex = Leb128.unsignedEncode(typeDescToIndex[typeDesc]!)
+            let elementSegmentIdx = resolveElementSegmentIdx(for: wasmInstruction.input(1))
+            return Data([Prefix.GC.rawValue, 0x0A]) + arrayIndex
+                + Leb128.unsignedEncode(elementSegmentIdx)
         case .wasmArrayLen(_):
             return Data([Prefix.GC.rawValue, 0x0F])
         case .wasmArrayGet(let op):

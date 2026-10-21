@@ -411,4 +411,7 @@ enum Opcode {
     case wasmRefCastDescEq(WasmRefCastDescEq)
     case wasmBranchOnCastDescEq(WasmBranchOnCastDescEq)
     case wasmBranchOnCastDescEqFail(WasmBranchOnCastDescEqFail)
+    case wasmTableFill(WasmTableFill)
+    case wasmArrayNewData(WasmArrayNewData)
+    case wasmArrayNewElem(WasmArrayNewElem)
 }

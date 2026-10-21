@@ -29,38 +29,6 @@ private func generateBranchOnCast(
 ) {
     let function = b.currentWasmModule.currentWasmFunction
 
-    if let typeDef {
-        let structDesc =
-            b.type(of: typeDef).wasmTypeDefinition?.description
-            as? WasmStructTypeDescription
-        let descriptorDesc = structDesc?.descriptor
-        if let descriptorDesc, probability(0.5) {
-            let targetIsExact = targetRefType.wasmReferenceType!.kind.isExact
-            let descriptorType = ILType.wasmIndexRef(
-                descriptorDesc, nullability: probability(0.1), isExact: targetIsExact)
-            let descriptor = function.findOrGenerateWasmVar(ofType: descriptorType)
-            let descriptorIsExact = b.type(of: descriptor).wasmReferenceType!.kind.isExact
-            // If the target type is exact (the label type for branchOnCast or the fallthrough
-            // type for branchOnCastFail), the descriptor needs to be exact as well.
-            assert(!targetIsExact || descriptorIsExact)
-            let castTypeIsExact = targetIsExact || (descriptorIsExact && probability(0.5))
-            let castType = ILType.wasmRef(
-                .Index(isExact: castTypeIsExact),
-                nullability: targetRefType.wasmReferenceType!.nullability)
-
-            if branchOnCastFail {
-                function.wasmBranchOnCastDescEqFail(
-                    sourceVar, descriptorRef: descriptor, targetRefType: castType,
-                    to: label, args: args)
-            } else {
-                function.wasmBranchOnCastDescEq(
-                    sourceVar, descriptorRef: descriptor, targetRefType: castType,
-                    to: label, args: args)
-            }
-            return
-        }
-    }
-
     let unlinkedTargetRefType: ILType
     if typeDef != nil && !targetRefType.wasmReferenceType!.isAbstract() {
         let isExact = targetRefType.wasmReferenceType!.kind.isExact
@@ -80,6 +48,52 @@ private func generateBranchOnCast(
             sourceVar, targetRefType: unlinkedTargetRefType, to: label, args: args, typeDef: typeDef
         )
     }
+}
+
+public func wasmCodeGenerators(enableCustomDescriptors: Bool) -> [CodeGenerator] {
+    return WasmCodeGenerators
+        + [wasmTypeGroupWithAllTypesGenerator(withCustomDescriptors: enableCustomDescriptors)]
+        + (enableCustomDescriptors ? wasmCustomDescriptorsCodeGenerators : [])
+}
+
+private func wasmTypeGroupWithAllTypesGenerator(withCustomDescriptors: Bool) -> CodeGenerator {
+    let typeDefinitionGenerators: [GeneratorStub] =
+        [
+            wasmArrayTypeGenerator(),
+            wasmStructTypeGenerator(),
+            wasmSignatureTypeGenerator(),
+        ] + (withCustomDescriptors ? [wasmCustomDescriptorsStructTypesGenerator()] : [])
+
+    let producedTypes: [GeneratorStub.Constraint] =
+        [
+            .init(.wasmTypeDef(), .IsWasmArray),
+            .init(.wasmTypeDef(), .IsWasmStruct),
+            .init(.wasmTypeDef(), .IsWasmFunction),
+        ]
+        + (withCustomDescriptors
+            ? [
+                .init(.wasmTypeDef(), .IsWasmStructWithDescriptor),  // The described struct
+                .init(.wasmTypeDef(), .IsWasmStruct),  // The descriptor struct
+            ] : [])
+
+    return CodeGenerator(
+        "WasmTypeGroupWithAllTypesGenerator",
+        [
+            GeneratorStub(
+                "WasmTypeGroupBeginGenerator",
+                provides: [.wasmTypeGroup]
+            ) { b in
+                b.emit(WasmBeginTypeGroup())
+            }
+        ] + typeDefinitionGenerators + [
+            GeneratorStub(
+                "WasmTypeGroupEndGenerator",
+                inContext: .single(.wasmTypeGroup),
+                producesComplex: producedTypes
+            ) { b in
+                b.wasmEndTypeGroup()
+            }
+        ])
 }
 
 public let WasmCodeGenerators: [CodeGenerator] = [
@@ -185,39 +199,9 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             },
         ]),
 
-    CodeGenerator(
-        "WasmTypeGroupWithAllTypesGenerator",
-        [
-            GeneratorStub(
-                "WasmTypeGroupBeginGenerator",
-                provides: [.wasmTypeGroup]
-            ) { b in
-                b.emit(WasmBeginTypeGroup())
-            },
-            wasmArrayTypeGenerator(),
-            wasmStructTypeGenerator(),
-            wasmSignatureTypeGenerator(),
-            wasmCustomDescriptorsStructTypesGenerator(),
-            GeneratorStub(
-                "WasmTypeGroupEndGenerator",
-                inContext: .single(.wasmTypeGroup),
-                producesComplex: [
-                    .init(.wasmTypeDef(), .IsWasmArray),
-                    .init(.wasmTypeDef(), .IsWasmStruct),
-                    .init(.wasmTypeDef(), .IsWasmFunction),
-                    .init(.wasmTypeDef(), .IsWasmStruct),
-                    .init(.wasmTypeDef(), .IsWasmStruct),
-                ]
-            ) { b in
-                b.wasmEndTypeGroup()
-            },
-        ]),
-
     CodeGenerator("WasmArrayTypeGenerator", [wasmArrayTypeGenerator()]),
     CodeGenerator("WasmStructTypeGenerator", [wasmStructTypeGenerator()]),
     CodeGenerator("WasmSignatureTypeGenerator", [wasmSignatureTypeGenerator()]),
-    CodeGenerator(
-        "WasmCustomDescriptorsStructTypesGenerator", [wasmCustomDescriptorsStructTypesGenerator()]),
 
     CodeGenerator(
         "WasmSelfReferenceGenerator", inContext: .single(.wasmTypeGroup),
@@ -258,6 +242,72 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                 function.wasmArrayNewFixed(arrayType: arrayType, elements: [])
             }
         }
+    },
+
+    CodeGenerator(
+        "WasmArrayNewDataGenerator",
+        inContext: .single(.wasmFunction),
+        inputs: .requiredComplex(.init(.wasmTypeDef(), .IsWasmArray), .init(.wasmDataSegment()))
+    ) { b, _, dataSegment in
+        let dataSegmentTypeInfo = b.type(of: dataSegment).wasmDataSegmentType!
+        if dataSegmentTypeInfo.isDropped {
+            return
+        }
+
+        // array.new_data requires an array type with non-reference elements.
+        let maybeArrayType = b.findVariable { v in
+            let typeDesc =
+                b.type(of: v).wasmTypeDefinition?.description as? WasmArrayTypeDescription
+            return typeDesc?.elementType.isWasmReferenceType == false
+        }
+        guard let arrayType = maybeArrayType else { return }
+
+        let typeDesc =
+            b.type(of: arrayType).wasmTypeDefinition!.description as! WasmArrayTypeDescription
+        let elementByteSize = typeDesc.elementType.wasmByteSize!
+        let function = b.currentWasmModule.currentWasmFunction
+
+        let segmentLength = Int64(dataSegmentTypeInfo.segmentLength)
+        let offsetValue = b.randomNonNegativeIndex(upTo: segmentLength)
+        let offset = function.consti32(Int32(offsetValue))
+
+        let maxElements = max(0, (segmentLength - offsetValue) / Int64(elementByteSize))
+        let size = function.consti32(Int32(b.randomSize(upTo: min(maxElements, 0x1000))))
+
+        function.wasmArrayNewData(
+            arrayType: arrayType, dataSegment: dataSegment, offset: offset, size: size)
+    },
+
+    CodeGenerator(
+        "WasmArrayNewElemGenerator",
+        inContext: .single(.wasmFunction),
+        inputs: .requiredComplex(.init(.wasmTypeDef(), .IsWasmArray), .init(.wasmElementSegment()))
+    ) { b, _, elementSegment in
+        let elementSegmentTypeInfo = b.type(of: elementSegment).wasmElementSegmentType!
+        if elementSegmentTypeInfo.isDropped {
+            return
+        }
+
+        // Element segments currently only hold funcrefs, so the array's element type must also be funcref.
+        // TODO(bettscheider): Support non-funcref element segments and arrays in array.new_elem.
+        let maybeArrayType = b.findVariable { v in
+            let typeDesc =
+                b.type(of: v).wasmTypeDefinition?.description as? WasmArrayTypeDescription
+            return typeDesc?.elementType == .wasmFuncRef()
+        }
+        guard let arrayType = maybeArrayType else { return }
+
+        let function = b.currentWasmModule.currentWasmFunction
+
+        let segmentLength = Int64(elementSegmentTypeInfo.segmentLength)
+        let offsetValue = b.randomNonNegativeIndex(upTo: segmentLength)
+        let offset = function.consti32(Int32(offsetValue))
+
+        let maxElements = segmentLength - offsetValue
+        let size = function.consti32(Int32(b.randomSize(upTo: min(maxElements, 0x1000))))
+
+        function.wasmArrayNewElem(
+            arrayType: arrayType, elementSegment: elementSegment, offset: offset, size: size)
     },
 
     // We use false nullability so we do not invoke null traps.
@@ -390,9 +440,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
         }
         let function = b.currentWasmModule.currentWasmFunction
 
-        if structType.descriptor != nil && probability(0.5) {
-            function.wasmRefGetDesc(theStruct: theStruct)
-        } else if let fieldIndex = (0..<structType.fields.count).randomElement() {
+        if let fieldIndex = (0..<structType.fields.count).randomElement() {
             function.wasmStructGet(
                 theStruct: theStruct, fieldIndex: fieldIndex, isSigned: Bool.random())
         }
@@ -575,27 +623,9 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                 fatalError("The type \(abstractType) shouldn't have a definition")
             }
 
-        let structDesc =
-            b.type(of: typeDef).wasmTypeDefinition?.description as? WasmStructTypeDescription
-        let descriptorDesc =
-            structDesc?.descriptor ?? (structDesc?.describes != nil ? structDesc : nil)
-        if let descriptorDesc, probability(0.5) {
-            assert(b.fuzzer.config.enableCustomDescriptors)
-            let descriptorType = ILType.wasmIndexRef(
-                descriptorDesc, nullability: probability(0.1), isExact: false)
-            // According to the subtyping rules, `descriptor` can be exact or in-exact.
-            let descriptor = function.findOrGenerateWasmVar(ofType: descriptorType)
-            let descriptorIsExact = b.type(of: descriptor).wasmReferenceType!.kind.isExact
-            let targetIsExact = descriptorIsExact && probability(0.5)
-            let targetRefType = ILType.wasmRef(
-                .Index(isExact: targetIsExact), nullability: probability(0.5))
-            function.wasmRefCastDescEq(
-                variable, descriptorRef: descriptor, targetRefType: targetRefType)
-        } else {
-            let isExact = b.fuzzer.config.enableCustomDescriptors && probability(0.5)
-            let refType = ILType.wasmRef(.Index(isExact: isExact), nullability: probability(0.5))
-            function.wasmRefCast(variable, refType: refType, typeDef: typeDef)
-        }
+        let isExact = b.fuzzer.config.enableCustomDescriptors && probability(0.5)
+        let refType = ILType.wasmRef(.Index(isExact: isExact), nullability: probability(0.5))
+        function.wasmRefCast(variable, refType: refType, typeDef: typeDef)
     },
 
     CodeGenerator(
@@ -715,7 +745,9 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             minPages: minPages, maxPages: maxPages, isShared: isShared, isMemory64: isMemory64)
     },
 
-    CodeGenerator("WasmDefineDataSegmentGenerator", inContext: .single(.wasm)) { b in
+    CodeGenerator(
+        "WasmDefineDataSegmentGenerator", inContext: .single(.wasm), produces: [.wasmDataSegment()]
+    ) { b in
         let dataSegment = b.randomBytes()
         b.currentWasmModule.addDataSegment(segment: dataSegment)
     },
@@ -869,7 +901,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             return type.Is(.object(ofGroup: "WasmMemory"))
                 && type.wasmMemoryType!.isMemory64 == srcMemoryTypeInfo.isMemory64
         }!
-        let dstMemoryTypeInfo = b.type(of: srcMemory).wasmMemoryType!
+        let dstMemoryTypeInfo = b.type(of: dstMemory).wasmMemoryType!
         let memArg = { v in function.memoryArgument(v, dstMemoryTypeInfo) }
 
         let srcMemSize = srcMemoryTypeInfo.limits.min * WasmConstants.specWasmMemPageSize
@@ -902,12 +934,12 @@ public let WasmCodeGenerators: [CodeGenerator] = [
         let offsetValue = b.randomNonNegativeIndex(upTo: memSize)
         let offset = function.memoryArgument(offsetValue, memoryTypeInfo)
         let byteToSet = function.consti32(Int32.random(in: 0...255))
-        let nrOfBytesToUpdate = function.memoryArgument(
+        let byteCount = function.memoryArgument(
             Int64.random(in: 0...(memSize - offsetValue)) + 1, memoryTypeInfo)
 
         function.wasmMemoryFill(
             memory: memory, offset: offset, byteToSet: byteToSet,
-            nrOfBytesToUpdate: nrOfBytesToUpdate)
+            byteCount: byteCount)
     },
 
     CodeGenerator(
@@ -931,14 +963,14 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             upTo: Int64(dataSegmentTypeInfo.segmentLength))
         let dataSegmentOffset = function.consti32(Int32(dataSegmentOffsetValue))
 
-        let maxNrOfBytesToUpdate = min(
+        let maxByteCount = min(
             memSize - memoryOffsetValue,
             Int64(dataSegmentTypeInfo.segmentLength) - dataSegmentOffsetValue)
-        let nrOfBytesToUpdate = function.consti32(Int32(b.randomSize(upTo: maxNrOfBytesToUpdate)))
+        let byteCount = function.consti32(Int32(b.randomSize(upTo: maxByteCount)))
 
         function.wasmMemoryInit(
             dataSegment: dataSegment, memory: memory, memoryOffset: memoryOffset,
-            dataSegmentOffset: dataSegmentOffset, nrOfBytesToUpdate: nrOfBytesToUpdate)
+            dataSegmentOffset: dataSegmentOffset, byteCount: byteCount)
     },
 
     CodeGenerator(
@@ -1005,8 +1037,9 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                     let actualEntryType = b.type(of: value)
                     let signature: Variable
                     if actualEntryType.Is(.wasmFunctionDef()) {
-                        signature = b.randomVariable(
-                            ofType: actualEntryType.wasmFunctionDef!.signatureType!)!
+                        // Use the function's signature, not a sub type's: call_indirect would trap.
+                        signature = b.getWasmTypeDef(
+                            for: actualEntryType.wasmFunctionDef!.signatureType!)
                     } else if let cachedSignature = cachedSignatures[
                         actualEntryType.signature ?? Signature.forUnknownFunction]
                     {
@@ -1035,15 +1068,13 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             definedSignatures: inputs, isTable64: probability(0.5))
     },
 
-    CodeGenerator("WasmDefineElementSegmentGenerator", inContext: .single(.wasm)) { b in
-        let expectedEntryType = b.currentWasmModule.getEntryTypeForTable(
-            elementType: .wasmFuncRef())
-        if b.randomVariable(ofType: expectedEntryType) == nil {
-            return
-        }
-
-        var elements: [Variable] = (0...Int.random(in: 0...8)).map { _ in
-            b.randomVariable(ofType: expectedEntryType)!
+    CodeGenerator(
+        "WasmDefineElementSegmentGenerator", inContext: .single(.wasm),
+        inputs: .required(.wasmFunctionDef()),
+        produces: [.wasmElementSegment()]
+    ) { b, _ in
+        let elements: [Variable] = (0...Int.random(in: 0...8)).map { _ in
+            b.findVariable { b.type(of: $0).Is(.wasmFunctionDef()) }!
         }
         b.currentWasmModule.addElementSegment(elements: elements)
     },
@@ -1112,6 +1143,109 @@ public let WasmCodeGenerators: [CodeGenerator] = [
     },
 
     CodeGenerator(
+        "WasmTableInitGenerator", inContext: .single(.wasmFunction),
+        inputs: .required(.object(ofGroup: "WasmTable"), .wasmElementSegment())
+    ) { b, _, elementSegment in
+        let elementSegmentTypeInfo = b.type(of: elementSegment).wasmElementSegmentType!
+        if elementSegmentTypeInfo.isDropped {
+            return
+        }
+        // Element segments currently only hold funcrefs, so the destination table must also be a funcref table.
+        // TODO(bettscheider): Support non-funcref element segments and tables in table.init.
+        let maybeTable = b.findVariable { v in
+            let type = b.type(of: v)
+            return type.Is(.object(ofGroup: "WasmTable"))
+                && type.wasmTableType!.elementType == .wasmFuncRef()
+        }
+        guard let table = maybeTable else { return }
+
+        let function = b.currentWasmModule.currentWasmFunction
+
+        let tableTypeInfo = b.type(of: table).wasmTableType!
+        let tableSize = Int64(tableTypeInfo.limits.min)
+        let tableOffsetValue = b.randomNonNegativeIndex(upTo: tableSize)
+        let tableOffset =
+            tableTypeInfo.isTable64
+            ? function.consti64(tableOffsetValue)
+            : function.consti32(Int32(tableOffsetValue))
+
+        let elementSegmentOffsetValue = b.randomNonNegativeIndex(
+            upTo: Int64(elementSegmentTypeInfo.segmentLength))
+        let elementSegmentOffset = function.consti32(Int32(elementSegmentOffsetValue))
+
+        let maxElementCount = min(
+            tableSize - tableOffsetValue,
+            Int64(elementSegmentTypeInfo.segmentLength) - elementSegmentOffsetValue)
+        let elementCount = function.consti32(
+            Int32(b.randomSize(upTo: maxElementCount)))
+
+        function.wasmTableInit(
+            elementSegment: elementSegment, table: table, tableOffset: tableOffset,
+            elementSegmentOffset: elementSegmentOffset, elementCount: elementCount)
+    },
+
+    CodeGenerator(
+        "WasmTableCopyGenerator", inContext: .single(.wasmFunction),
+        inputs: .required(.object(ofGroup: "WasmTable"))
+    ) { b, srcTable in
+        let function = b.currentWasmModule.currentWasmFunction
+        let srcTableTypeInfo = b.type(of: srcTable).wasmTableType!
+        let dstTable = b.findVariable { v in
+            let type = b.type(of: v)
+            return type.Is(.object(ofGroup: "WasmTable"))
+                && type.wasmTableType!.isTable64 == srcTableTypeInfo.isTable64
+                && srcTableTypeInfo.elementType.Is(type.wasmTableType!.elementType)
+        }!
+        let dstTableTypeInfo = b.type(of: dstTable).wasmTableType!
+        let tableArg = { (v: Int64) in
+            dstTableTypeInfo.isTable64
+                ? function.consti64(v)
+                : function.consti32(Int32(v))
+        }
+
+        let srcTableSize = Int64(srcTableTypeInfo.limits.min)
+        let dstTableSize = Int64(dstTableTypeInfo.limits.min)
+        let srcOffsetValue = b.randomNonNegativeIndex(upTo: srcTableSize)
+        let srcOffset = tableArg(srcOffsetValue)
+        let dstOffsetValue = b.randomNonNegativeIndex(upTo: dstTableSize)
+        let dstOffset = tableArg(dstOffsetValue)
+
+        let maxCopySize = min(srcTableSize - srcOffsetValue, dstTableSize - dstOffsetValue)
+        let copySizeValue = b.randomSize(upTo: maxCopySize)
+        let copySize = tableArg(copySizeValue)
+
+        function.wasmTableCopy(
+            dstTable: dstTable, srcTable: srcTable, dstOffset: dstOffset, srcOffset: srcOffset,
+            count: copySize)
+    },
+
+    CodeGenerator(
+        "WasmTableFillGenerator", inContext: .single(.wasmFunction),
+        inputs: .required(.object(ofGroup: "WasmTable"))
+    ) { b, table in
+        let function = b.currentWasmModule.currentWasmFunction
+        let tableTypeInfo = b.type(of: table).wasmTableType!
+        let value = function.findOrGenerateWasmVar(ofType: tableTypeInfo.elementType)
+
+        let tableArg = { (v: Int64) in
+            tableTypeInfo.isTable64
+                ? function.consti64(v)
+                : function.consti32(Int32(v))
+        }
+
+        let tableSize = Int64(tableTypeInfo.limits.min)
+        let offsetValue = b.randomNonNegativeIndex(upTo: tableSize)
+        let offset = tableArg(offsetValue)
+
+        let elementCountValue = b.randomSize(upTo: tableSize - offsetValue)
+        let elementCount = tableArg(elementCountValue)
+
+        function.wasmTableFill(
+            table: table, offset: offset, value: value,
+            elementCount: elementCount)
+    },
+
+    CodeGenerator(
         "WasmCallIndirectGenerator", inContext: .single(.wasmFunction),
         inputs: .required(.object(ofGroup: "WasmTable"))
     ) { b, table in
@@ -1126,10 +1260,17 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             ? function.consti64(Int64(tableIndex))
             : function.consti32(Int32(tableIndex))
         let signatureDefType = tableType.knownEntrySignatures[tableIndex]
-        let signatureDef = b.getWasmTypeDef(for: signatureDefType)
-        let wasmSignature = signatureDefType.wasmFunctionSignatureDefSignature
+        var signatureDef = b.getWasmTypeDef(for: signatureDefType)
+        // The signature check of call_indirect is a sub type check, so we can also call the
+        // function through a super type of its signature.
+        if probability(0.5), let superDef = b.randomWasmSupertypeDef(of: signatureDef) {
+            signatureDef = superDef
+        }
+        let wasmSignature = b.type(of: signatureDef).wasmFunctionSignatureDefSignature
 
-        guard let functionArgs = b.randomWasmArguments(forWasmSignature: wasmSignature)
+        guard
+            let functionArgs = b.randomWasmArguments(
+                forWasmSignature: wasmSignature, generate: true)
         else { return }
 
         function.wasmCallIndirect(
@@ -1158,7 +1299,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             b.findVariable {
                 let varType = b.type(of: $0)
                 return varType.Is(.wasmFuncRef())
-                    && varType.Is(.wasmRef(.Index(), nullability: false))
+                    && varType.Is(.anyNonNullableIndexRef)
             } ?? function.wasmRefFunc(functionVar)
 
         let signatureDef = b.getWasmTypeDef(for: b.type(of: functionRef))
@@ -1176,12 +1317,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                 (b.findVariable { v in
                     let type = b.type(of: v)
                     return type.Is(.wasmFunctionDef())
-                        && type.wasmFunctionDefSignature!.outputTypes.count
-                            == function.signature.outputTypes.count
-                        && zip(
-                            function.signature.outputTypes,
-                            type.wasmFunctionDefSignature!.outputTypes
-                        ).allSatisfy { $0.subsumes($1) }
+                        && function.canReturnCall(type.wasmFunctionDefSignature!)
                 })
         else { return }
 
@@ -1206,12 +1342,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                 (b.findVariable { v in
                     let type = b.type(of: v)
                     return type.Is(.wasmFunctionDef())
-                        && function.signature.outputTypes.count
-                            == type.wasmFunctionDefSignature!.outputTypes.count
-                        && zip(
-                            function.signature.outputTypes,
-                            type.wasmFunctionDefSignature!.outputTypes
-                        ).allSatisfy { $0.subsumes($1) }
+                        && function.canReturnCall(type.wasmFunctionDefSignature!)
                 })
         else { return }
         let signature = b.type(of: functionVar).wasmFunctionDefSignature!
@@ -1230,18 +1361,25 @@ public let WasmCodeGenerators: [CodeGenerator] = [
 
         let matchingIndices = tableType.knownEntrySignatures.enumerated().compactMap {
             (index, signatureDef) -> Int? in
-            let wasmSignature = signatureDef.wasmFunctionSignatureDefSignature
-            return
-                (function.signature.outputTypes.count == wasmSignature.outputTypes.count
-                && zip(function.signature.outputTypes, wasmSignature.outputTypes).allSatisfy {
-                    $0.subsumes($1)
-                }) ? index : nil
+            function.canReturnCall(signatureDef.wasmFunctionSignatureDefSignature) ? index : nil
         }
 
         guard let tableIndex = matchingIndices.randomElement() else { return }
         let signatureDefType = tableType.knownEntrySignatures[tableIndex]
-        let signatureDef = b.getWasmTypeDef(for: signatureDefType)
-        let wasmSignature = signatureDefType.wasmFunctionSignatureDefSignature
+        var signatureDef = b.getWasmTypeDef(for: signatureDefType)
+        // Similar to the WasmCallIndirectGenerator, sometimes call the function through a super
+        // type of its signature. The results of the super type signature need to be compatible
+        // with the results of the current function.
+        if probability(0.5),
+            let superDef = b.randomWasmSupertypeDef(
+                of: signatureDef,
+                satisfying: {
+                    function.canReturnCall(b.type(of: $0).wasmFunctionSignatureDefSignature)
+                })
+        {
+            signatureDef = superDef
+        }
+        let wasmSignature = b.type(of: signatureDef).wasmFunctionSignatureDefSignature
 
         let indexVar =
             tableType.isTable64
@@ -1249,7 +1387,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             : function.consti32(Int32(tableIndex))
         guard
             let functionArgs = b.randomWasmArguments(
-                forWasmSignature: wasmSignature)
+                forWasmSignature: wasmSignature, generate: true)
         else { return }
         function.wasmReturnCallIndirect(
             signatureDef: signatureDef, table: table,
@@ -1654,11 +1792,20 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                 provides: [.wasmFunction]
             ) { b in
                 let module = b.currentWasmModule
-                // TODO(mliedtke): If we want to allow non-nullable types, we'll need to ensure that
-                // we are able to also generate them in all cases and contexts.
-                let (signature, indexTypes) = b.randomWasmGcSignature(allowNonNullable: false)
-                let signatureDef = b.wasmDefineAdHocSignatureType(
-                    signature: signature, indexTypes: indexTypes)
+                let signatureDef: Variable
+                if probability(0.9), let typeGroupSignature = b.randomWasmFunctionSignatureTypeDef()
+                {
+                    // Unlike ad hoc signatures, signature types defined in type groups can have
+                    // super and sub types.
+                    signatureDef = typeGroupSignature
+                } else {
+                    // TODO(mliedtke): If we want to allow non-nullable types, we'll need to ensure
+                    // that we are able to also generate them in all cases and contexts.
+                    let (signature, indexTypes) = b.randomWasmGcSignature(allowNonNullable: false)
+                    signatureDef = b.wasmDefineAdHocSignatureType(
+                        signature: signature, indexTypes: indexTypes)
+                }
+                let signature = b.type(of: signatureDef).wasmFunctionSignatureDefSignature
                 b.emit(
                     BeginWasmFunction(parameterCount: signature.parameterTypes.count),
                     withInputs: [signatureDef])
@@ -2848,11 +2995,10 @@ private let wasmCustomDescriptorsStructTypesGenerator = {
         "WasmCustomDescriptorsStructTypesGenerator",
         inContext: .single(.wasmTypeGroup),
         producesComplex: [
-            .init(.wasmTypeDef(), .IsWasmStruct),
-            .init(.wasmTypeDef(), .IsWasmStruct),
+            .init(.wasmTypeDef(), .IsWasmStructWithDescriptor),  // The described struct
+            .init(.wasmTypeDef(), .IsWasmStruct),  // The descriptor struct
         ]
     ) { b in
-        guard b.fuzzer.config.enableCustomDescriptors else { return }
         let finality = probability(0.25)
         let (fieldsA, indexTypesA) = b.generateRandomWasmStructFields()
         let typeA = b.wasmDefineStructType(
@@ -2862,5 +3008,158 @@ private let wasmCustomDescriptorsStructTypesGenerator = {
         let (fieldsB, indexTypesB) = b.generateRandomWasmStructFields()
         _ = b.wasmDefineStructType(
             fields: fieldsB, indexTypes: indexTypesB, isFinal: finality, describes: typeA)
+    }
+}
+
+/// Code generators that may only be used if the custom descriptors feature is enabled.
+///
+/// These are registered separately (see `wasmCodeGenerators()`) because they guarantee to
+/// produce/consume struct types with custom descriptors, which cannot be created when the feature
+/// is disabled.
+private let wasmCustomDescriptorsCodeGenerators: [CodeGenerator] = [
+    CodeGenerator(
+        "WasmCustomDescriptorsStructTypesGenerator", [wasmCustomDescriptorsStructTypesGenerator()]),
+
+    CodeGenerator(
+        "WasmRefGetDescGenerator", inContext: .single(.wasmFunction),
+        inputs: .requiredComplex(.init(.wasmTypeDef(), .IsWasmStructWithDescriptor)),
+        producesComplex: [.init(.anyNonNullableIndexRef, .IsWasmStruct)]
+    ) { b, structTypeDef in
+        let function = b.currentWasmModule.currentWasmFunction
+        let structDesc =
+            b.type(of: structTypeDef).wasmTypeDefinition!.description as! WasmStructTypeDescription
+        let structType = ILType.wasmIndexRef(
+            structDesc, nullability: false, isExact: false)
+        let theStruct = function.findOrGenerateWasmVar(ofType: structType)
+        function.wasmRefGetDesc(theStruct: theStruct)
+    },
+
+    CodeGenerator(
+        "WasmRefCastDescEqGenerator", inContext: .single(.wasmFunction),
+        inputs: .requiredComplex(.init(.wasmTypeDef(), .IsWasmStructWithDescriptor)),
+        produces: [.wasmStructRef()]
+    ) { b, structTypeDef in
+        let function = b.currentWasmModule.currentWasmFunction
+        let structDesc =
+            b.type(of: structTypeDef).wasmTypeDefinition!.description as! WasmStructTypeDescription
+
+        let descriptorType = ILType.wasmIndexRef(
+            structDesc.descriptor!, nullability: probability(0.1), isExact: false)
+        // According to the subtyping rules, `descriptor` can be exact or in-exact.
+        let descriptor = function.findOrGenerateWasmVar(ofType: descriptorType)
+        let descriptorIsExact = b.type(of: descriptor).wasmReferenceType!.kind.isExact
+        let targetIsExact = descriptorIsExact && probability(0.5)
+
+        // Either pick an arbitrary `anyref` (50%), or the described struct type itself (50%), and pass
+        // that to `findOrGenerateWasmVar()`. In the latter case, the cast can still fail because it checks
+        // whether the runtime descriptor instance matches.
+        let sourceType =
+            probability(0.5)
+            ? ILType.wasmIndexRef(structDesc, nullability: true, isExact: false)
+            : .wasmAnyRef()
+        let sourceVar = function.findOrGenerateWasmVar(ofType: sourceType)
+
+        let targetRefType = ILType.wasmRef(
+            .Index(isExact: targetIsExact), nullability: probability(0.5))
+        function.wasmRefCastDescEq(
+            sourceVar, descriptorRef: descriptor, targetRefType: targetRefType)
+    },
+
+    CodeGenerator(
+        "WasmBranchOnCastDescEqGenerator", inContext: .single(.wasmFunction),
+        inputs: .requiredComplex(.init(.wasmTypeDef(), .IsWasmStructWithDescriptor))
+    ) { b, structTypeDef in
+        generateBranchOnCastDesc(b: b, structTypeDef: structTypeDef, branchOnCastFail: false)
+    },
+
+    CodeGenerator(
+        "WasmBranchOnCastDescEqFailGenerator", inContext: .single(.wasmFunction),
+        inputs: .requiredComplex(.init(.wasmTypeDef(), .IsWasmStructWithDescriptor))
+    ) { b, structTypeDef in
+        generateBranchOnCastDesc(b: b, structTypeDef: structTypeDef, branchOnCastFail: true)
+    },
+]
+
+private func generateBranchOnCastDesc(
+    b: ProgramBuilder, structTypeDef: Variable, branchOnCastFail: Bool
+) {
+    let function = b.currentWasmModule.currentWasmFunction
+    // Guaranteed by the .IsWasmStructWithDescriptor input requirement of the calling generators.
+    let structDesc =
+        b.type(of: structTypeDef).wasmTypeDefinition!.description as! WasmStructTypeDescription
+
+    // If the cast target type is exact, the descriptor needs to be exact as well, so request an
+    // exact descriptor value whenever we want to cast to an exact type.
+    let descriptorIsExact = probability(0.5)
+    let castIsExact = descriptorIsExact && probability(0.5)
+    // TODO(bettscheider): Support non-nullable target types. This requires being able to
+    // generate non-nullable values for the block results, see randomWasmBlockOutputTypes().
+    let castType = ILType.wasmRef(.Index(isExact: castIsExact), nullability: true)
+    let descriptorType = ILType.wasmIndexRef(
+        structDesc.descriptor!, nullability: probability(0.1), isExact: descriptorIsExact)
+
+    let sourceType =
+        probability(0.5)
+        ? ILType.wasmIndexRef(structDesc, nullability: true, isExact: false)
+        : .wasmAnyRef()
+
+    // The value carried to the label: br_on_cast_desc branches with the successfully cast value,
+    // br_on_cast_desc_fail with the original, uncast one.
+    let branchedRefType =
+        branchOnCastFail
+        ? sourceType
+        : ILType.wasmIndexRef(structDesc, nullability: true, isExact: castIsExact)
+
+    @discardableResult
+    func emitBranch(to label: Variable, args: [Variable]) -> [Variable] {
+        assert(branchedRefType.Is(b.type(of: label).wasmLabelType!.parameters.last!))
+        let descriptor = function.findOrGenerateWasmVar(ofType: descriptorType)
+        assert(!castIsExact || b.type(of: descriptor).wasmReferenceType!.kind.isExact)
+        let sourceVar = function.findOrGenerateWasmVar(ofType: sourceType)
+        if branchOnCastFail {
+            return function.wasmBranchOnCastDescEqFail(
+                sourceVar, descriptorRef: descriptor, targetRefType: castType, to: label,
+                args: args)
+        } else {
+            return function.wasmBranchOnCastDescEq(
+                sourceVar, descriptorRef: descriptor, targetRefType: castType, to: label,
+                args: args)
+        }
+    }
+
+    // Branch out of an enclosing block whenever one can accept the branched value. Its last
+    // parameter only has to be a supertype, so this also covers labels that expect an abstract
+    // heap type or a supertype of the described struct.
+    if let label = b.findVariable(satisfying: {
+        guard let last = b.type(of: $0).wasmLabelType?.parameters.last else { return false }
+        return branchedRefType.Is(last)
+    }) {
+        let labelParams = b.type(of: label).wasmLabelType!.parameters
+        emitBranch(to: label, args: labelParams.dropLast().map(function.findOrGenerateWasmVar))
+        return
+    }
+
+    // Otherwise create a fitting block ourselves, widening its label every now and then for the
+    // same reason. (There is nothing to widen when branchedRefType is already the top type.)
+    let blockRefType =
+        branchedRefType == .wasmAnyRef() || probability(0.5)
+        ? branchedRefType
+        : chooseUniform(from: [
+            // Drops the exactness of the cast type (a no-op if the branched type isn't exact).
+            ILType.wasmIndexRef(structDesc, nullability: true, isExact: false),
+            .wasmStructRef(),
+            .wasmEqRef(),
+            .wasmAnyRef(),
+        ])
+    let outputTypes = b.randomWasmBlockOutputTypes(upTo: 2) + [blockRefType]
+
+    function.wasmBuildBlockWithResults(with: [] => outputTypes, args: []) { blockLabel, _ in
+        let args = outputTypes.dropLast().map(function.findOrGenerateWasmVar)
+        let fallthroughOutputs = emitBranch(to: blockLabel, args: args)
+        // On fallthrough, br_on_cast_desc_fail puts the successfully cast value on the stack, so
+        // its outputs are exactly the block results. br_on_cast_desc instead leaves the value that
+        // did *not* match the cast, whose type doesn't fit the block result, so generate that one.
+        return b.type(of: fallthroughOutputs.last!).Is(blockRefType)
+            ? fallthroughOutputs : args + [function.findOrGenerateWasmVar(ofType: blockRefType)]
     }
 }

@@ -571,11 +571,13 @@ public class OperationMutator: BaseInstructionMutator {
         case .constSimd128(_):
             newOp = ConstSimd128(
                 value: (0..<16).map { _ in UInt8.random(in: UInt8.min...UInt8.max) })
-        case .wasmSimd128IntegerUnOp(_):
+        case .wasmSimd128IntegerUnOp(let op):
             let shape = chooseUniform(from: WasmSimd128Shape.allCases.filter { !$0.isFloat() })
+            // We can't convert between i32-producing operations (all_true, bitmask) and
+            // v128-producing operations.
             let unOpKind = chooseUniform(
                 from: WasmSimd128IntegerUnOpKind.allCases.filter {
-                    $0.isValidForShape(shape: shape)
+                    $0.isValidForShape(shape: shape) && $0.outputType() == op.unOpKind.outputType()
                 })
             newOp = WasmSimd128IntegerUnOp(shape: shape, unOpKind: unOpKind)
         case .wasmSimd128IntegerBinOp(let op):
@@ -954,6 +956,8 @@ public class OperationMutator: BaseInstructionMutator {
             .wasmResolveForwardReference(_),
             .wasmArrayNewFixed(_),
             .wasmArrayNewDefault(_),
+            .wasmArrayNewData(_),
+            .wasmArrayNewElem(_),
             .wasmArrayLen(_),
             .wasmArraySet(_),
             .wasmStructNewDefault(_),
@@ -972,6 +976,7 @@ public class OperationMutator: BaseInstructionMutator {
             .wasmDropElementSegment(_),
             .wasmTableInit(_),
             .wasmTableCopy(_),
+            .wasmTableFill(_),
             .wasmStructNew(_),
             .wasmRefEq(_),
             .wasmRefCast(_),
@@ -980,10 +985,6 @@ public class OperationMutator: BaseInstructionMutator {
             let mutability = instr.isOperationMutable ? "mutable" : "immutable"
             fatalError("Unexpected operation \(instr.op.opcode), marked as \(mutability)")
         }
-
-        // This assert is here to prevent subtle bugs if we ever decide to add flags that are "alive" during program building / mutation.
-        // If we add flags, remove this assert and change the code below.
-        assert(instr.flags == .empty)
 
         var modifiedOp = newOp
         if let optionalOp = modifiedOp as? ReceiverOptionalOperation, probability(0.1) {
@@ -1017,16 +1018,31 @@ public class OperationMutator: BaseInstructionMutator {
 
         switch instr.op.opcode {
         case .createArray(let op):
-            newOp = CreateArray(
-                numInitialValues: op.numInitialValues + 1, elementGroupName: op.elementGroupName)
-            let elementType = op.elementGroupName.map {
-                b.fuzzer.environment.type(ofGroupOrEnum: $0)
-            }
-            inputs.append(
-                elementType.map { b.randomVariable(forUseAs: $0) } ?? b.randomJsVariable())
+            newOp = CreateArray(numInitialValues: op.numInitialValues + 1)
+            let elementType =
+                instr.inputs.isEmpty
+                ? .jsAnything
+                : instr.inputs.reduce(ILType.nothing) {
+                    $0 | b.type(of: $1)
+                }
+            inputs.append(b.randomVariable(forUseAs: elementType))
         case .createArrayWithSpread(let op):
-            let spreads = op.spreads + [Bool.random()]
-            inputs.append(b.randomJsVariable())
+            let elementType =
+                instr.inputs.isEmpty
+                ? .jsAnything
+                : zip(instr.inputs, op.spreads).reduce(ILType.nothing) {
+                    result, entry in
+                    let (input, isSpread) = entry
+                    let inputType = b.type(of: input)
+                    let resolvedElementType =
+                        isSpread ? (inputType.iterableElementType ?? .jsAnything) : inputType
+                    return result | resolvedElementType
+                }
+            let isSpread = Bool.random()
+            inputs.append(
+                b.randomVariable(
+                    forUseAs: isSpread ? .iterable(ofElementType: elementType) : elementType))
+            let spreads = op.spreads + [isSpread]
             newOp = CreateArrayWithSpread(spreads: spreads)
         case .callFunction(let op):
             inputs.append(b.randomJsVariable())
@@ -1112,16 +1128,14 @@ public class OperationMutator: BaseInstructionMutator {
             inputs.append(b.randomJsVariable())
             newOp = ExportVariables(exportNames: names)
         case .createMap(let op):
-            newOp = CreateMap(
-                numInitialValues: op.numInitialValues + 1, keyGroupName: op.keyGroupName,
-                valueGroupName: op.valueGroupName)
-            var elementType = ILType.jsArray
-            if let keyGroup = op.keyGroupName, let valueGroup = op.valueGroupName {
-                let keyType = b.fuzzer.environment.type(ofGroupOrEnum: keyGroup)
-                let valueType = b.fuzzer.environment.type(ofGroupOrEnum: valueGroup)
-                elementType = ILType.createJsArrayType(ofElementType: keyType | valueType)
-            }
-            inputs.append(b.randomVariable(forUseAs: elementType))
+            newOp = CreateMap(numInitialValues: op.numInitialValues + 1)
+            let entryType =
+                instr.inputs.isEmpty
+                ? .jsArray
+                : instr.inputs.reduce(ILType.nothing) {
+                    $0 | b.type(of: $1)
+                }
+            inputs.append(b.randomVariable(forUseAs: entryType))
 
         case .wasmArrayNewFixed(let op):
             let arrayType = b.type(of: instr.input(0))
@@ -1146,9 +1160,6 @@ public class OperationMutator: BaseInstructionMutator {
         assert(inputs.count != instr.inputs.count)
         let inouts = inputs + instr.outputs + instr.innerOutputs
 
-        // This assert is here to prevent subtle bugs if we ever decide to add flags that are "alive" during program building / mutation.
-        // If we add flags, remove this assert and change the code below.
-        assert(instr.flags == .empty)
         return Instruction(newOp, inouts: inouts)
     }
 

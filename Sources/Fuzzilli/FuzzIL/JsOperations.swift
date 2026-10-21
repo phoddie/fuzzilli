@@ -291,9 +291,14 @@ public struct RegExpFlags: OptionSet, Hashable {
         var strRepr = ""
 
         // These flags are mutually exclusive, will lead to runtime exceptions if used together
-        assert(!(contains(.unicode) && contains(.unicodeSets)))
+        if contains(.unicode) && contains(.unicodeSets) {
+            fatalError("Invalid regexp flags")
+        }
+        if !RegExpFlags.allKnownFlags.isSuperset(of: self) {
+            fatalError("Unknown regexp flag")
+        }
 
-        for (flag, char) in RegExpFlags.flagToCharDict {
+        for (flag, char) in RegExpFlags.flagsInOrder {
             if contains(flag) {
                 strRepr += char
             }
@@ -355,17 +360,23 @@ public struct RegExpFlags: OptionSet, Hashable {
         return flags
     }
 
-    private static let flagToCharDict: [RegExpFlags: String] = [
-        .empty: "",
-        .caseInsensitive: "i",
-        .global: "g",
-        .multiline: "m",
-        .dotall: "s",
-        .unicode: "u",
-        .sticky: "y",
-        .hasIndices: "d",
-        .unicodeSets: "v",
+    // The flags together with their character representation. This must be an
+    // ordered collection so that we always produce the same string when
+    // lifting.
+    private static let flagsInOrder: [(RegExpFlags, String)] = [
+        (.hasIndices, "d"),
+        (.global, "g"),
+        (.caseInsensitive, "i"),
+        (.multiline, "m"),
+        (.dotall, "s"),
+        (.unicode, "u"),
+        (.unicodeSets, "v"),
+        (.sticky, "y"),
     ]
+
+    private static let allKnownFlags = flagsInOrder.reduce(into: RegExpFlags.empty) {
+        $0.formUnion($1.0)
+    }
 
     static func | (lhs: RegExpFlags, rhs: RegExpFlags) -> RegExpFlags {
         return RegExpFlags(rawValue: lhs.rawValue | rhs.rawValue)
@@ -1003,10 +1014,7 @@ final class CreateArray: JsOperation {
         return numInputs
     }
 
-    let elementGroupName: String?
-
-    init(numInitialValues: Int, elementGroupName: String? = nil) {
-        self.elementGroupName = elementGroupName
+    init(numInitialValues: Int) {
         super.init(
             numInputs: numInitialValues, numOutputs: 1, firstVariadicInput: 0,
             attributes: [.isVariadic])
@@ -3545,9 +3553,9 @@ final class EndBundleModuleEntryPoint: JsOperation {
 /// Creates a new JavaScript Map object.
 ///
 /// While creating a Map is already possible in FuzzIL by calling the `Map`
-/// constructor this dedicated operation allows for parameterizing the types of
-/// the keys and values (via group names), providing more precise type
-/// information to the fuzzer for fuzzing programs with strict type requirements.
+/// constructor, this dedicated operation allows the key and value types to be
+/// inferred from the initial entries, providing more precise type information
+/// to the fuzzer for fuzzing programs with strict type requirements.
 final class CreateMap: JsOperation {
     override var opcode: Opcode { .createMap(self) }
 
@@ -3555,12 +3563,7 @@ final class CreateMap: JsOperation {
         return numInputs
     }
 
-    let keyGroupName: String?
-    let valueGroupName: String?
-
-    init(numInitialValues: Int, keyGroupName: String? = nil, valueGroupName: String? = nil) {
-        self.keyGroupName = keyGroupName
-        self.valueGroupName = valueGroupName
+    init(numInitialValues: Int) {
         super.init(
             numInputs: numInitialValues, numOutputs: 1, firstVariadicInput: 0,
             attributes: [.isVariadic])

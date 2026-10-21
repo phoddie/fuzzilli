@@ -406,6 +406,9 @@ message Instruction {
         WasmRefCastDescEq wasmRefCastDescEq = 380;
         WasmBranchOnCastDescEq wasmBranchOnCastDescEq = 381;
         WasmBranchOnCastDescEqFail wasmBranchOnCastDescEqFail = 382;
+        WasmTableFill wasmTableFill = 383;
+        WasmArrayNewData wasmArrayNewData = 384;
+        WasmArrayNewElem wasmArrayNewElem = 385;
     }
 }
 

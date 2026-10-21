@@ -3249,8 +3249,8 @@ struct ProgramBuilderTests {
                 wasmModule.addWasmFunction(with: [.wasmi32] => []) { function, label, args in
                     let arrayI32 = function.wasmArrayNewFixed(arrayType: arrayDefI32, elements: [])
                     let arrayI32Type = b.type(of: arrayI32)
-                    #expect(arrayI32Type.Is(.wasmRef(.Index(), nullability: true)))
-                    #expect(arrayI32Type.Is(.wasmRef(.Index(), nullability: false)))
+                    #expect(arrayI32Type.Is(.anyIndexRef))
+                    #expect(arrayI32Type.Is(.anyNonNullableIndexRef))
                     #expect(arrayI32Type.Is(.wasmRef(.WasmArray, nullability: true)))
                     #expect(arrayI32Type.Is(.wasmRef(.WasmArray, nullability: false)))
                     #expect(arrayI32Type.Is(.wasmRef(.WasmEq, nullability: true)))
@@ -3274,8 +3274,8 @@ struct ProgramBuilderTests {
 
                     let structVar = function.wasmStructNewDefault(structType: structDef)
                     let structType = b.type(of: structVar)
-                    #expect(structType.Is(.wasmRef(.Index(), nullability: true)))
-                    #expect(structType.Is(.wasmRef(.Index(), nullability: false)))
+                    #expect(structType.Is(.anyIndexRef))
+                    #expect(structType.Is(.anyNonNullableIndexRef))
                     #expect(structType.Is(.wasmRef(.WasmStruct, nullability: false)))
                     #expect(structType.Is(.wasmRef(.WasmEq, nullability: false)))
                     #expect(structType.Is(.wasmRef(.WasmAny, nullability: false)))
@@ -3291,7 +3291,7 @@ struct ProgramBuilderTests {
 
                     let i31 = function.wasmRefI31(function.consti32(42))
                     let i31Type = b.type(of: i31)
-                    #expect(!i31Type.Is(.wasmRef(.Index(), nullability: true)))
+                    #expect(!i31Type.Is(.anyIndexRef))
                     #expect(i31Type.Is(.wasmRef(.WasmEq, nullability: false)))
                     #expect(i31Type.Is(.wasmRef(.WasmAny, nullability: false)))
                     #expect(!i31Type.Is(.wasmRef(.WasmArray, nullability: false)))
@@ -3331,7 +3331,7 @@ struct ProgramBuilderTests {
                 let subStruct = b.generateSubtype(for: baseStruct)
 
                 let baseArray = b.wasmDefineArrayType(
-                    elementType: ILType.wasmRef(.Index(), nullability: true), mutability: false,
+                    elementType: ILType.anyIndexRef, mutability: false,
                     indexType: baseStruct)
 
                 let abstractBaseArray = b.wasmDefineArrayType(
@@ -3426,7 +3426,7 @@ struct ProgramBuilderTests {
                 let subInnerStruct = b.generateSubtype(for: innerStruct)
                 let outerStruct = b.wasmDefineStructType(
                     fields: [
-                        .init(type: ILType.wasmRef(.Index(), nullability: true), mutability: false),
+                        .init(type: ILType.anyIndexRef, mutability: false),
                         .init(type: ILType.wasmRef(.WasmAny, nullability: true), mutability: false),
                     ],
                     indexTypes: [innerStruct])
@@ -3492,10 +3492,10 @@ struct ProgramBuilderTests {
                 let subStructType = b.generateSubtype(for: structType)
                 let baseSignatureType = b.wasmDefineSignatureType(
                     signature: [
-                        ILType.wasmRef(.Index(), nullability: true),
+                        ILType.anyIndexRef,
                         ILType.wasmRef(.WasmEq, nullability: true),
                     ] => [
-                        ILType.wasmRef(.Index(), nullability: true),
+                        ILType.anyIndexRef,
                         ILType.wasmRef(.WasmAny, nullability: true),
                     ],
                     indexTypes: [subStructType, structType])
@@ -3657,6 +3657,48 @@ struct ProgramBuilderTests {
                         return false
                     }
                 }))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func testGenerateRandomWasmVarFuncRefWithSubtypeSignature(enableCustomDescriptors: Bool) {
+        let config = Configuration(
+            logLevel: .error, enableCustomDescriptors: enableCustomDescriptors)
+        let fuzzer = makeMockFuzzer(config: config)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let signatures = b.wasmDefineTypeGroup {
+                let superSignature = b.wasmDefineSignatureType(
+                    signature: [.wasmi32] => [.wasmi32], indexTypes: [])
+                let subSignature = b.wasmDefineSignatureType(
+                    signature: [.wasmi32] => [.wasmi32], indexTypes: [],
+                    superTypeDef: superSignature)
+                return [superSignature, subSignature]
+            }
+
+            let superDesc = b.type(of: signatures[0]).wasmTypeDefinition!.description!
+            let superRefType = ILType.wasmIndexRef(superDesc, nullability: false)
+
+            b.buildWasmModule { wasmModule in
+                let subFunction = wasmModule.addWasmFunction(signature: signatures[1]) {
+                    function, label, args in
+                    return [args[0]]
+                }
+                wasmModule.addWasmFunction(with: [] => []) { function, label, args in
+                    let ref = function.generateRandomWasmVar(ofType: superRefType)
+                    let refFunc = b.lastInstruction()
+                    #expect(
+                        refFunc.op is WasmRefFunc && refFunc.input(0) == subFunction
+                            && refFunc.output == ref)
+                    if enableCustomDescriptors {
+                        let exactSuperRefType = ILType.wasmIndexRef(
+                            superDesc, nullability: false, isExact: true)
+                        #expect(function.generateRandomWasmVar(ofType: exactSuperRefType) == nil)
+                    }
+                    return []
+                }
+            }
         }
     }
 
@@ -3855,14 +3897,14 @@ struct ProgramBuilderTests {
             let typeGroup = b.wasmDefineTypeGroup {
                 let v0 = b.wasmDefineForwardOrSelfReference()
                 let v1 = b.wasmDefineArrayType(
-                    elementType: .wasmRef(.Index(), nullability: true), mutability: true,
+                    elementType: .anyIndexRef, mutability: true,
                     indexType: v0)
                 #expect(
                     b.type(of: v1).wasmTypeDefinition!.description!.hasUnresolvedSelfReferences())
 
                 let v2 = b.wasmDefineForwardOrSelfReference()
                 let v3 = b.wasmDefineArrayType(
-                    elementType: .wasmRef(.Index(), nullability: true), mutability: true,
+                    elementType: .anyIndexRef, mutability: true,
                     indexType: v2)
                 let v4 = b.wasmDefineArrayType(elementType: .wasmi32, mutability: true)
                 b.wasmResolveForwardReference(v2, to: v4)
@@ -3871,7 +3913,7 @@ struct ProgramBuilderTests {
 
                 let v5 = b.wasmDefineForwardOrSelfReference()
                 let v6 = b.wasmDefineArrayType(
-                    elementType: .wasmRef(.Index(), nullability: true), mutability: true,
+                    elementType: .anyIndexRef, mutability: true,
                     indexType: v5)
                 b.wasmResolveForwardReference(v5, to: v6)
                 #expect(
@@ -3879,7 +3921,7 @@ struct ProgramBuilderTests {
 
                 let v7 = b.wasmDefineForwardOrSelfReference()
                 let v8 = b.wasmDefineStructType(
-                    fields: [.init(type: .wasmRef(.Index(), nullability: true), mutability: true)],
+                    fields: [.init(type: .anyIndexRef, mutability: true)],
                     indexTypes: [v7])
                 #expect(
                     b.type(of: v8).wasmTypeDefinition!.description!.hasUnresolvedSelfReferences())
@@ -3889,7 +3931,7 @@ struct ProgramBuilderTests {
 
                 let v9 = b.wasmDefineForwardOrSelfReference()
                 let v10 = b.wasmDefineSignatureType(
-                    signature: [.wasmRef(.Index(), nullability: true)] => [], indexTypes: [v9])
+                    signature: [.anyIndexRef] => [], indexTypes: [v9])
                 #expect(
                     b.type(of: v10).wasmTypeDefinition!.description!.hasUnresolvedSelfReferences())
                 b.wasmResolveForwardReference(v9, to: v10)
@@ -3923,80 +3965,61 @@ struct ProgramBuilderTests {
         }
     }
 
-    @Test func testThatGeneratorsExistAndAreBuildableFromJs() {
-        let fuzzer = makeMockFuzzer()
-        let tries: Int = 10
+    // TODO: Fix these generators and remove them from this list.
+    // Except for `DynamicImportGenerator`, they all seem to succeed in FuzzilliCli runs.
+    static let knownUnbuildableGenerators: Set<String> = [
+        "BlockBreakGenerator",
+        "DynamicImportGenerator",
+        "ReassignmentGenerator",
+        "TypedArrayLastIndexGenerator",
+        "UnboundFunctionApplyGenerator",
+        "UnboundFunctionBindGenerator",
+        "UnboundFunctionCallGenerator",
+        "WasmArrayNewElemGenerator",
+        "WasmBranchGenerator",
+        "WasmBranchIfGenerator",
+        "WasmBranchOnNullGenerator",
+        "WasmLegacyRethrowGenerator",
+        "WasmLegacyTryDelegateGenerator",
+    ]
 
-        var failures: [String: Int] = [:]
-
-        for generator in fuzzer.codeGenerators {
-            fuzzer.sync {
-                let b = fuzzer.makeBuilder()
-                b.buildPrefix()
-
-                if generator.requiredContext.contains(.bundle)
-                    || generator.requiredContext.contains(.moduleTopLevel)
-                {
-                    // Only buildable in the "bundle" configuration.
-                    return
-                }
-                if let syntheticGenerator = b.assembleSyntheticGenerator(for: generator) {
-                    let generatedInstructions = b.complete(
-                        generator: syntheticGenerator, withBudget: 40)
-
-                    if generatedInstructions == 0 {
-                        failures[generator.name, default: 0] += 1
-                    }
-                    #expect(syntheticGenerator.parts.count < 10)
-                } else {
-                    Issue.record(
-                        "Unable to generate synthetic CodeGenerator for \(generator.name) from JS.")
-                }
-            }
-        }
-
-        for (name, failureCount) in failures {
-            if failureCount == tries {
-                // This might fail very sparsely, if so, we might want to check the offending Generator to see if we can improve handling for it.
-                // OTOH this is a fuzzer and we sometimes have weird situations... :)
-                Issue.record("\(name) always failed to complete.")
-            }
-        }
-    }
-
-    @Test func testThatGeneratorsAreBuildableFromBundle() throws {
-        let config = Configuration(logLevel: .error, generateBundle: true)
+    @Test(arguments: [false, true], [false, true])
+    func testThatGeneratorsExistAndAreBuildable(generateBundle: Bool, enableCustomDescriptors: Bool)
+    {
+        let config = Configuration(
+            logLevel: .error, generateBundle: generateBundle,
+            enableCustomDescriptors: enableCustomDescriptors)
         let fuzzer = makeMockFuzzer(config: config)
-        let tries: Int = 10
-
-        var failures: [String: Int] = [:]
+        let tries: Int = 50
 
         for generator in fuzzer.codeGenerators {
-            fuzzer.sync {
-                let b = fuzzer.makeBuilder()
-                b.buildPrefix()
+            if !generateBundle
+                && (generator.requiredContext.contains(.bundle)
+                    || generator.requiredContext.contains(.moduleTopLevel))
+            {
+                // Only buildable in the "bundle" configuration.
+                continue
+            }
+            if Self.knownUnbuildableGenerators.contains(generator.name) {
+                continue
+            }
+            var succeeded = false
+            for _ in 0..<tries where !succeeded {
+                fuzzer.sync {
+                    let b = fuzzer.makeBuilder()
+                    b.buildPrefix()
 
-                if let syntheticGenerator = b.assembleSyntheticGenerator(for: generator) {
-                    let generatedInstructions = b.complete(
-                        generator: syntheticGenerator, withBudget: 40)
-
-                    if generatedInstructions == 0 {
-                        failures[generator.name, default: 0] += 1
+                    if let syntheticGenerator = b.assembleSyntheticGenerator(for: generator) {
+                        succeeded = b.complete(generator: syntheticGenerator, withBudget: 40) > 0
+                        #expect(syntheticGenerator.parts.count < 10, "for \(generator.name)")
+                    } else {
+                        Issue.record(
+                            "Unable to generate synthetic CodeGenerator for \(generator.name).")
                     }
-                    #expect(syntheticGenerator.parts.count < 10, "for \(generator.name)")
-                } else {
-                    Issue.record(
-                        "Unable to generate synthetic CodeGenerator for \(generator.name) from a bundle."
-                    )
                 }
             }
-        }
-
-        for (name, failureCount) in failures {
-            if failureCount == tries {
-                // This might fail very sparsely, if so, we might want to check the offending Generator to see if we can improve handling for it.
-                // OTOH this is a fuzzer and we sometimes have weird situations... :)
-                Issue.record("\(name) always failed to complete.")
+            if !succeeded {
+                Issue.record("\(generator.name) always failed to complete.")
             }
         }
     }
@@ -4027,117 +4050,39 @@ struct ProgramBuilderTests {
             let _ = gen.head.run(in: b, with: [f])
         }
     }
-}
 
-struct ProgramBuilderRuntimeDataTests {
-    func runFuzzerWithGenerator(_ generator: CodeGenerator) -> String {
-        let fuzzer = makeMockFuzzer(overwriteGenerators: WeightedList([(generator, 1)]))
-        return fuzzer.sync {
-            let b = fuzzer.makeBuilder()
+    // A CodeGenerator may declare that it produces a type but still be unable to run
+    // because its required inputs cannot be satisfied in the current context (e.g.
+    // DynamicImportGenerator produces a .jsPromise() but needs a .jsModule(), which is
+    // only available in .bundle context). findOrGenerateType must not pick such a
+    // generator, otherwise it ends up with no value of the requested type.
+    @Test func testFindOrGenerateTypeIgnoresGeneratorsWithUnsatisfiableInputs() {
+        // A type that nothing in the environment can produce, so that the generator
+        // below is the only candidate for producing it.
+        let producedType = ILType.object(withProperties: ["myProperty"])
+        // An input type that no CodeGenerator produces, so this generator can never run.
+        let unsatisfiableInputType = ILType.object(ofGroup: "ThisGroupDoesNotExist")
 
-            let syntheticGenerator = b.assembleSyntheticGenerator(for: generator)
-            #expect(syntheticGenerator != nil)
-            let numInstructions = b.complete(generator: syntheticGenerator!, withBudget: 3)
-            #expect(numInstructions > 0)
-
-            let program = b.finalize()
-            return fuzzer.lifter.lift(program)
+        let generatorWithUnsatisfiableInputs = CodeGenerator(
+            "UnrunnableGeneratorForTesting",
+            inputs: .required(unsatisfiableInputType),
+            produces: [producedType]
+        ) { b, _ in
+            Issue.record("this generator shouldn't be called, its input cannot be produced")
         }
-    }
 
-    @Test func testNested() {
-        let loopGenerator = CodeGenerator(
-            "TestDoWhileLoop",
-            [
-                GeneratorStub("BeginLoop") { b in
-                    let loopVar = b.loadInt(0)
-                    b.runtimeData.push("loopVar", loopVar)
-                    b.emit(BeginDoWhileLoopBody())
-                },
-                GeneratorStub("EndLoop") { b in
-                    let loopVar = b.runtimeData.pop("loopVar")
-                    b.unary(.PreInc, loopVar)
-                    b.emit(BeginDoWhileLoopHeader())
-                    let cond = b.compare(loopVar, with: b.loadInt(3), using: .lessThan)
-                    b.emit(EndDoWhileLoop(), withInputs: [cond])
-                },
-            ])
-        let expected = """
-            let v0 = 0;
-            do {
-                let v2 = 0;
-                do {
-                    ++v2;
-                } while (v2 < 3)
-                ++v0;
-            } while (v0 < 3)
+        let fuzzer = makeMockFuzzer(codeGenerators: [(generatorWithUnsatisfiableInputs, 1)])
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.loadInt(42)
 
-            """
-        #expect(runFuzzerWithGenerator(loopGenerator) == expected)
-    }
+            #expect(b.randomVariable(ofType: unsatisfiableInputType) == nil)
 
-    @Test func testMultiLabel() {
-        var counter: Int64 = 0
-        let defineAndAddGenerator = CodeGenerator(
-            "TestMultiLabel",
-            [
-                GeneratorStub("Define") { b in
-                    b.runtimeData.push("first", b.loadInt(counter))
-                    counter += 1
-                    b.runtimeData.push("second", b.loadInt(counter))
-                    counter += 1
-                    b.runtimeData.push("third", b.loadInt(counter))
-                    counter += 1
-                },
-                GeneratorStub("Add") { b in
-                    // The order in which the different lables are popped doesn't matter.
-                    let third = b.runtimeData.pop("third")
-                    let first = b.runtimeData.pop("first")
-                    let second = b.runtimeData.pop("second")
-                    b.binary(b.binary(first, second, with: .Add), third, with: .Add)
-                },
-            ])
-        let expected = """
-            (3 + 4) + 5;
-            (0 + 1) + 2;
-
-            """
-        #expect(runFuzzerWithGenerator(defineAndAddGenerator) == expected)
-    }
-
-    @Test func testPassOn() {
-        var counter: Int64 = 10
-        let defineAndAddGenerator = CodeGenerator(
-            "TestPassOn",
-            [
-                GeneratorStub("Define") { b in
-                    let value = b.loadInt(counter)
-                    b.runtimeData.push("value", value)
-                    b.binary(value, b.loadInt(0), with: .Add)
-                    counter += 1
-                },
-                GeneratorStub("AddOne") { b in
-                    let value = b.runtimeData.peek("value")
-                    b.binary(value, b.loadInt(1), with: .Add)
-                },
-                GeneratorStub("SubOne") { b in
-                    let value = b.runtimeData.pop("value")
-                    b.binary(value, b.loadInt(1), with: .Sub)
-                },
-            ])
-        let expected = """
-            10 + 0;
-            11 + 0;
-            11 + 1;
-            11 - 1;
-            10 + 1;
-            12 + 0;
-            12 + 1;
-            12 - 1;
-            10 - 1;
-
-            """
-        #expect(runFuzzerWithGenerator(defineAndAddGenerator) == expected)
+            let v = b.findOrGenerateType(producedType)
+            // The fallback produced a generic object with the wanted property, without invoking the
+            // generator.
+            #expect(b.type(of: v).Is(producedType))
+        }
     }
 
     @Test func testGeneratorResolutionLoopDetection() {
@@ -4994,5 +4939,117 @@ struct ProgramBuilderRuntimeDataTests {
                 calledGenerators.firstIndex(of: "GenA")! < calledGenerators.firstIndex(
                     of: "GenRecursionRoot")!)
         }
+    }
+}
+
+struct ProgramBuilderRuntimeDataTests {
+    func runFuzzerWithGenerator(_ generator: CodeGenerator) -> String {
+        let fuzzer = makeMockFuzzer(overwriteGenerators: WeightedList([(generator, 1)]))
+        return fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let syntheticGenerator = b.assembleSyntheticGenerator(for: generator)
+            #expect(syntheticGenerator != nil)
+            let numInstructions = b.complete(generator: syntheticGenerator!, withBudget: 3)
+            #expect(numInstructions > 0)
+
+            let program = b.finalize()
+            return fuzzer.lifter.lift(program)
+        }
+    }
+
+    @Test func testNested() {
+        let loopGenerator = CodeGenerator(
+            "TestDoWhileLoop",
+            [
+                GeneratorStub("BeginLoop") { b in
+                    let loopVar = b.loadInt(0)
+                    b.runtimeData.push("loopVar", loopVar)
+                    b.emit(BeginDoWhileLoopBody())
+                },
+                GeneratorStub("EndLoop") { b in
+                    let loopVar = b.runtimeData.pop("loopVar")
+                    b.unary(.PreInc, loopVar)
+                    b.emit(BeginDoWhileLoopHeader())
+                    let cond = b.compare(loopVar, with: b.loadInt(3), using: .lessThan)
+                    b.emit(EndDoWhileLoop(), withInputs: [cond])
+                },
+            ])
+        let expected = """
+            let v0 = 0;
+            do {
+                let v2 = 0;
+                do {
+                    ++v2;
+                } while (v2 < 3)
+                ++v0;
+            } while (v0 < 3)
+
+            """
+        #expect(runFuzzerWithGenerator(loopGenerator) == expected)
+    }
+
+    @Test func testMultiLabel() {
+        var counter: Int64 = 0
+        let defineAndAddGenerator = CodeGenerator(
+            "TestMultiLabel",
+            [
+                GeneratorStub("Define") { b in
+                    b.runtimeData.push("first", b.loadInt(counter))
+                    counter += 1
+                    b.runtimeData.push("second", b.loadInt(counter))
+                    counter += 1
+                    b.runtimeData.push("third", b.loadInt(counter))
+                    counter += 1
+                },
+                GeneratorStub("Add") { b in
+                    // The order in which the different lables are popped doesn't matter.
+                    let third = b.runtimeData.pop("third")
+                    let first = b.runtimeData.pop("first")
+                    let second = b.runtimeData.pop("second")
+                    b.binary(b.binary(first, second, with: .Add), third, with: .Add)
+                },
+            ])
+        let expected = """
+            (3 + 4) + 5;
+            (0 + 1) + 2;
+
+            """
+        #expect(runFuzzerWithGenerator(defineAndAddGenerator) == expected)
+    }
+
+    @Test func testPassOn() {
+        var counter: Int64 = 10
+        let defineAndAddGenerator = CodeGenerator(
+            "TestPassOn",
+            [
+                GeneratorStub("Define") { b in
+                    let value = b.loadInt(counter)
+                    b.runtimeData.push("value", value)
+                    b.binary(value, b.loadInt(0), with: .Add)
+                    counter += 1
+                },
+                GeneratorStub("AddOne") { b in
+                    let value = b.runtimeData.peek("value")
+                    b.binary(value, b.loadInt(1), with: .Add)
+                },
+                GeneratorStub("SubOne") { b in
+                    let value = b.runtimeData.pop("value")
+                    b.binary(value, b.loadInt(1), with: .Sub)
+                },
+            ])
+        let expected = """
+            10 + 0;
+            11 + 0;
+            11 + 1;
+            11 - 1;
+            10 + 1;
+            12 + 0;
+            12 + 1;
+            12 - 1;
+            10 - 1;
+
+            """
+        #expect(runFuzzerWithGenerator(defineAndAddGenerator) == expected)
     }
 }

@@ -71,10 +71,26 @@ public class JavaScriptCompiler {
         return v
     }
 
+    /// Checks that the compiler hasn't exceeded the maximum number of variables or instructions that FuzzIL can represent.
+    private func checkCapacity() throws {
+        // Leave a safety margin so that AST nodes emitting multiple instructions or variables
+        // do not overflow UInt16 mid-node before the next capacity check.
+        let safetyMargin = 100
+        guard
+            nextVariable < Code.maxNumberOfVariables - safetyMargin
+                && code.count < Int(UInt16.max) - safetyMargin
+        else {
+            throw CompilerError.unsupportedFeatureError(
+                "Program exceeds maximum instruction or variable limit supported by FuzzIL"
+            )
+        }
+    }
+
     @discardableResult
     private func compileClass(
         _ name: String, superClass: ExpressionNode?, fields: [ClassFieldNode], isExpression: Bool
     ) throws -> Variable {
+        try checkCapacity()
         // The expressions for property values, computed properties and method default parameters need to be emitted before the class declaration is opened.
         var propertyValues = [Variable]()
         var computedKeys = [Variable]()
@@ -349,6 +365,7 @@ public class JavaScriptCompiler {
     }
 
     private func compileStatement(_ node: StatementNode, pendingLabel: String? = nil) throws {
+        try checkCapacity()
         guard let stmt = node.statement else {
             throw CompilerError.invalidASTError("missing concrete statement in statement node")
         }
@@ -1078,6 +1095,7 @@ public class JavaScriptCompiler {
 
     @discardableResult
     private func compileExpression(_ node: ExpressionNode) throws -> Variable {
+        try checkCapacity()
         guard let expr = node.expression else {
             throw CompilerError.invalidASTError("missing concrete expression in expression node")
         }
@@ -1209,31 +1227,39 @@ public class JavaScriptCompiler {
             return rhs
 
         case .objectExpression(let objectExpression):
+            guard objectExpression.fields.count <= UInt16.max else {
+                throw CompilerError.unsupportedFeatureError(
+                    "Object expression exceeds maximum supported properties: \(objectExpression.fields.count) (maximum is \(UInt16.max))"
+                )
+            }
             // The expressions for property values, computed properties and method default parameters need to be emitted before the object literal is opened.
             var propertyValues = [Variable]()
             var computedKeys = [Variable]()
             var methodDefaultValues = [[Variable]]()
+            func compileComputedKey(_ key: Compiler_Protobuf_PropertyKey) throws {
+                if case .expression(let expression) = key.body {
+                    computedKeys.append(try compileExpression(expression))
+                }
+            }
             for field in objectExpression.fields {
                 guard let field = field.field else {
                     throw CompilerError.invalidNodeError(
                         "missing concrete field in object expression")
                 }
 
-                let key: Compiler_Protobuf_PropertyKey
                 switch field {
                 case .property(let property):
+                    try compileComputedKey(property.key)
                     propertyValues.append(try compileExpression(property.value))
-                    key = property.key
                 case .method(let method):
+                    try compileComputedKey(method.key)
                     methodDefaultValues.append(try compileDefaultValues(for: method.parameters))
-                    key = method.key
                 case .getter(let getter):
-                    key = getter.key
+                    try compileComputedKey(getter.key)
                 case .setter(let setter):
-                    key = setter.key
-                }
-                if case .expression(let expression) = key.body {
-                    computedKeys.append(try compileExpression(expression))
+                    try compileComputedKey(setter.key)
+                case .spread(let spread):
+                    propertyValues.append(try compileExpression(spread.argument))
                 }
             }
 
@@ -1265,6 +1291,10 @@ public class JavaScriptCompiler {
                         throw CompilerError.invalidNodeError(
                             "Private properties are not valid in object literals")
                     }
+                case .spread:
+                    emit(
+                        ObjectLiteralCopyProperties(),
+                        withInputs: [propertyValues.removeLast()])
                 case .method(let method):
                     let defaultValues = methodDefaultValues.removeLast()
                     let parameters = try convertParameters(method.parameters)
@@ -1390,6 +1420,11 @@ public class JavaScriptCompiler {
             return emit(EndObjectLiteral()).output
 
         case .arrayExpression(let arrayExpression):
+            guard arrayExpression.elements.count <= UInt16.max else {
+                throw CompilerError.unsupportedFeatureError(
+                    "Array expression exceeds maximum supported elements: \(arrayExpression.elements.count) (maximum is \(UInt16.max))"
+                )
+            }
             var elements = [Variable]()
             var undefined: Variable? = nil
             var spreads = [Bool]()
@@ -2082,6 +2117,11 @@ public class JavaScriptCompiler {
     }
 
     private func compileCallArguments(_ args: [ExpressionNode]) throws -> ([Variable], [Bool]) {
+        guard args.count <= UInt16.max else {
+            throw CompilerError.unsupportedFeatureError(
+                "Call expression exceeds maximum supported arguments: \(args.count) (maximum is \(UInt16.max))"
+            )
+        }
         var variables = [Variable]()
         var spreads = [Bool]()
 

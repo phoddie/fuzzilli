@@ -226,7 +226,7 @@ public class ProgramBuilder {
     /// Constructs a new program builder for the given fuzzer.
     init(for fuzzer: Fuzzer, parent: Program?, isBundle: Bool) {
         self.fuzzer = fuzzer
-        self.jsTyper = JSTyper(for: fuzzer.environment, isBundle: isBundle)
+        self.jsTyper = JSTyper(for: fuzzer.environment)
         self.parent = parent
         self.isBundle = isBundle
 
@@ -869,23 +869,18 @@ public class ProgramBuilder {
                     }
 
                     let element = self.generateTypeInternal(iterableElementType)
-                    // Workaround for Mojo fuzzing: array literals can be annotated of being of a specific element type group.
-                    if let elementGroupName = iterableElementType.group {
-                        return self.createArray(with: [element], elementGroupName: elementGroupName)
-                    } else {
-                        let array = self.createArray(with: [element])
+                    let array = self.createArray(with: [element])
 
-                        // Ideally, `self.type(of: array)` should be a subtype of `type`.
-                        // Should this fail, we want a warning, but we should not abort!
-                        // These arrays used to be untyped and meaningful mutations were still being applied.
-                        if !self.type(of: array).Is(type) {
-                            self.logger.warning(
-                                "Type of generated array (\(self.type(of: array))) is not a subtype of the requested array type (\(type))."
-                            )
-                        }
-
-                        return array
+                    // Ideally, `self.type(of: array)` should be a subtype of `type`.
+                    // Should this fail, we want a warning, but we should not abort!
+                    // These arrays used to be untyped and meaningful mutations were still being applied.
+                    if !self.type(of: array).Is(type) {
+                        self.logger.warning(
+                            "Type of generated array (\(self.type(of: array))) is not a subtype of the requested array type (\(type))."
+                        )
                     }
+
+                    return array
                 },
             .function():
                 {
@@ -1000,6 +995,10 @@ public class ProgramBuilder {
                             && $0.parts.last!.produces.contains(where: { produces in
                                 produces.type.Is(type)
                             })
+                            // Only consider generators whose inputs we can actually satisfy.
+                            // This check is conservative; it's possible complete() could generate
+                            // some of the missing inputs on the fly, but we cannot know it here.
+                            && self.missingInputs(generator: $0).isEmpty
                     })
 
                     func useGenerator() -> Variable {
@@ -1694,7 +1693,7 @@ public class ProgramBuilder {
 
     /// Adopts an instruction from the program that is currently configured for adoption into the program being constructed.
     public func adopt(_ instr: Instruction) {
-        internalAppend(Instruction(instr.op, inouts: adopt(instr.inouts), flags: instr.flags))
+        internalAppend(Instruction(instr.op, inouts: adopt(instr.inouts)))
     }
 
     /// Append an instruction at the current position.
@@ -1843,7 +1842,7 @@ public class ProgramBuilder {
         // Step (2): determine which instructions can be part of the slice and attempt to find replacement variables for the outputs of instructions that cannot be included.
         //
         // We need a typer to be able to find compatible replacement variables if we are merging the dataflows of the two programs.
-        var typer = JSTyper(for: fuzzer.environment, isBundle: program.code.isBundle)
+        var typer = JSTyper(for: fuzzer.environment)
         // The set of variables that are available for a slice. A variable is available either because the instruction that outputs
         // it can be part of the slice or because the variable has been remapped to a host variable.
         var availableVariables = VariableSet()
@@ -2043,7 +2042,7 @@ public class ProgramBuilder {
                 variableMap[output] = nextVariable()
             }
             let inouts = instr.inouts.map({ variableMap[$0]! })
-            append(Instruction(instr.op, inouts: inouts, flags: instr.flags))
+            append(Instruction(instr.op, inouts: inouts))
         }
 
         trace("Splicing done")
@@ -2434,7 +2433,7 @@ public class ProgramBuilder {
                 nextVariable()
             }
 
-        append(Instruction(newOp, inouts: Array(newInputs) + newOutputs, flags: instr.flags))
+        append(Instruction(newOp, inouts: Array(newInputs) + newOutputs))
     }
 
     // This function knows its own budget, and splits it to its yield points.
@@ -2587,6 +2586,15 @@ public class ProgramBuilder {
         }
     }
 
+    // Calculate missing inputs (not satisfied by existing variables) for a generator.
+    private func missingInputs(generator: CodeGenerator) -> [GeneratorStub.Constraint] {
+        return generator.parts.flatMap { $0.inputs.constraints }.filter {
+            nestedRequirement in
+            findVariable(satisfying: { nestedRequirement.fulfilled(by: self.type(of: $0)) })
+                == nil
+        }
+    }
+
     private func findGeneratorSequence(for targetRequirement: GeneratorStub.Constraint)
         -> [CodeGenerator]?
     {
@@ -2635,14 +2643,7 @@ public class ProgramBuilder {
             }
 
             for generator in usableGenerators {
-
-                // Calculate missing inputs (not satisfied by existing variables)
-                let missingInputs = generator.parts.flatMap { $0.inputs.constraints }.filter {
-                    nestedRequirement in
-                    findVariable(satisfying: { nestedRequirement.fulfilled(by: self.type(of: $0)) })
-                        == nil
-                }
-
+                let missingInputs = missingInputs(generator: generator)
                 priorityQueue.insert(
                     SearchState(
                         sequence: state.sequence + [generator],
@@ -2666,9 +2667,7 @@ public class ProgramBuilder {
                 let usableGenerators = fuzzer.codeGenerators.filter {
                     $0.requiredContext.isSubset(of: context)
                         && $0.produces.contains(where: requirement.fulfilled)
-                        && $0.parts.first!.inputs.constraints.allSatisfy { requirement in
-                            findVariable { requirement.fulfilled(by: self.type(of: $0)) } != nil
-                        }
+                        && self.missingInputs(generator: $0).isEmpty
                 }
 
                 // Cannot build type here.
@@ -3487,12 +3486,11 @@ public class ProgramBuilder {
     }
 
     @discardableResult
-    public func createArray(with initialValues: [Variable], elementGroupName: String? = nil)
+    public func createArray(with initialValues: [Variable])
         -> Variable
     {
         return emit(
-            CreateArray(numInitialValues: initialValues.count, elementGroupName: elementGroupName),
-            withInputs: initialValues
+            CreateArray(numInitialValues: initialValues.count), withInputs: initialValues
         )
         .output
     }
@@ -3515,8 +3513,7 @@ public class ProgramBuilder {
 
     @discardableResult
     public func createMap(
-        withKeys initialKeys: [Variable], withValues initialValues: [Variable],
-        keyGroupName: String? = nil, valueGroupName: String? = nil
+        withKeys initialKeys: [Variable], withValues initialValues: [Variable]
     )
         -> Variable
     {
@@ -3526,13 +3523,8 @@ public class ProgramBuilder {
         let mapEntries = zip(initialKeys, initialValues).map { key, value in
             createArray(with: [key, value])
         }
-        return emit(
-            CreateMap(
-                numInitialValues: initialKeys.count, keyGroupName: keyGroupName,
-                valueGroupName: valueGroupName),
-            withInputs: mapEntries
-        )
-        .output
+        return emit(CreateMap(numInitialValues: initialKeys.count), withInputs: mapEntries)
+            .output
     }
 
     @discardableResult
@@ -5323,7 +5315,7 @@ public class ProgramBuilder {
         @discardableResult
         public func wasmTableGet(tableRef: Variable, idx: Variable) -> Variable {
             let tableType = b.type(of: tableRef)
-            let offsetType = tableType.wasmTableType!.isTable64 ? ILType.wasmi64 : ILType.wasmi32
+            let offsetType = tableType.wasmTableType!.addrType
             return b.emit(
                 WasmTableGet(elementType: tableType.wasmTableType!.elementType),
                 withInputs: [tableRef, idx], types: [tableType, offsetType]
@@ -5333,7 +5325,7 @@ public class ProgramBuilder {
         public func wasmTableSet(tableRef: Variable, idx: Variable, to value: Variable) {
             let tableType = b.type(of: tableRef)
             let elementType = tableType.wasmTableType!.elementType
-            let offsetType = tableType.wasmTableType!.isTable64 ? ILType.wasmi64 : ILType.wasmi32
+            let offsetType = tableType.wasmTableType!.addrType
             b.emit(
                 WasmTableSet(), withInputs: [tableRef, idx, value],
                 types: [tableType, offsetType, elementType])
@@ -5360,7 +5352,7 @@ public class ProgramBuilder {
         {
             let tableType = b.type(of: table)
             let elementType = tableType.wasmTableType!.elementType
-            let offsetType = tableType.wasmTableType!.isTable64 ? ILType.wasmi64 : ILType.wasmi32
+            let offsetType = tableType.wasmTableType!.addrType
             return b.emit(
                 WasmTableGrow(), withInputs: [table, initialValue, delta],
                 types: [.object(ofGroup: "WasmTable"), elementType, offsetType]
@@ -5372,16 +5364,14 @@ public class ProgramBuilder {
             signatureDef: Variable, table: Variable, functionArgs: [Variable], tableIndex: Variable
         ) -> [Variable] {
             let signature = b.type(of: signatureDef).wasmFunctionSignatureDefSignature
-            let isTable64 = b.type(of: table).wasmTableType!.isTable64
+            let addrType = b.type(of: table).wasmTableType!.addrType
             return Array(
                 b.emit(
                     WasmCallIndirect(
                         parameterCount: signature.parameterTypes.count,
                         outputCount: signature.outputTypes.count),
                     withInputs: [table, signatureDef] + functionArgs + [tableIndex],
-                    types: [.wasmTable, .wasmTypeDef()] + signature.parameterTypes + [
-                        isTable64 ? .wasmi64 : .wasmi32
-                    ]
+                    types: [.wasmTable, .wasmTypeDef()] + signature.parameterTypes + [addrType]
                 ).outputs)
         }
 
@@ -5414,16 +5404,19 @@ public class ProgramBuilder {
                 ).outputs)
         }
 
+        public func canReturnCall(_ signature: WasmSignature) -> Bool {
+            return self.signature.outputTypes.count == signature.outputTypes.count
+                && zip(self.signature.outputTypes, signature.outputTypes).allSatisfy {
+                    $0.subsumes($1)
+                }
+        }
+
         public func wasmReturnCallRef(
             functionRef: Variable, functionArgs: [Variable]
         ) {
             let signatureDef = b.getWasmTypeDef(for: b.type(of: functionRef))
             let signature = b.type(of: signatureDef).wasmFunctionSignatureDefSignature
-            assert(
-                self.signature.outputTypes.count == signature.outputTypes.count
-                    && zip(self.signature.outputTypes, signature.outputTypes).allSatisfy {
-                        $0.subsumes($1)
-                    })
+            assert(canReturnCall(signature))
             b.emit(
                 WasmReturnCallRef(parameterCount: signature.parameterTypes.count),
                 withInputs: functionArgs + [functionRef],
@@ -5432,11 +5425,7 @@ public class ProgramBuilder {
 
         public func wasmReturnCallDirect(function: Variable, functionArgs: [Variable]) {
             let signature = b.type(of: function).wasmFunctionDefSignature!
-            assert(
-                self.signature.outputTypes.count == signature.outputTypes.count
-                    && zip(self.signature.outputTypes, signature.outputTypes).allSatisfy {
-                        $0.subsumes($1)
-                    })
+            assert(canReturnCall(signature))
             b.emit(
                 WasmReturnCallDirect(parameterCount: signature.parameterTypes.count),
                 withInputs: [function] + functionArgs,
@@ -5447,18 +5436,12 @@ public class ProgramBuilder {
             signatureDef: Variable, table: Variable, functionArgs: [Variable], tableIndex: Variable
         ) {
             let signature = b.type(of: signatureDef).wasmFunctionSignatureDefSignature
-            let isTable64 = b.type(of: table).wasmTableType!.isTable64
-            assert(
-                self.signature.outputTypes.count == signature.outputTypes.count
-                    && zip(self.signature.outputTypes, signature.outputTypes).allSatisfy {
-                        $0.subsumes($1)
-                    })
+            assert(canReturnCall(signature))
+            let addrType = b.type(of: table).wasmTableType!.addrType
             b.emit(
                 WasmReturnCallIndirect(parameterCount: signature.parameterTypes.count),
                 withInputs: [table, signatureDef] + functionArgs + [tableIndex],
-                types: [.wasmTable, .wasmTypeDef()] + signature.parameterTypes + [
-                    isTable64 ? .wasmi64 : .wasmi32
-                ])
+                types: [.wasmTable, .wasmTypeDef()] + signature.parameterTypes + [addrType])
         }
 
         @discardableResult
@@ -5591,23 +5574,23 @@ public class ProgramBuilder {
         }
 
         public func wasmMemoryFill(
-            memory: Variable, offset: Variable, byteToSet: Variable, nrOfBytesToUpdate: Variable
+            memory: Variable, offset: Variable, byteToSet: Variable, byteCount: Variable
         ) {
             let addrType = b.type(of: memory).wasmMemoryType!.addrType
             b.emit(
-                WasmMemoryFill(), withInputs: [memory, offset, byteToSet, nrOfBytesToUpdate],
+                WasmMemoryFill(), withInputs: [memory, offset, byteToSet, byteCount],
                 types: [.object(ofGroup: "WasmMemory"), addrType, .wasmi32, addrType])
         }
 
         public func wasmMemoryInit(
             dataSegment: Variable, memory: Variable, memoryOffset: Variable,
-            dataSegmentOffset: Variable, nrOfBytesToUpdate: Variable
+            dataSegmentOffset: Variable, byteCount: Variable
         ) {
             let addrType = b.type(of: memory).wasmMemoryType!.addrType
             b.emit(
                 WasmMemoryInit(),
                 withInputs: [
-                    dataSegment, memory, memoryOffset, dataSegmentOffset, nrOfBytesToUpdate,
+                    dataSegment, memory, memoryOffset, dataSegmentOffset, byteCount,
                 ],
                 types: [
                     .wasmDataSegment(), .object(ofGroup: "WasmMemory"), addrType, .wasmi32,
@@ -5628,18 +5611,17 @@ public class ProgramBuilder {
         // TODO(pawkra): support shared tables and element segments.
         public func wasmTableInit(
             elementSegment: Variable, table: Variable, tableOffset: Variable,
-            elementSegmentOffset: Variable, nrOfElementsToUpdate: Variable
+            elementSegmentOffset: Variable, elementCount: Variable
         ) {
             let elementSegmentType = ILType.wasmFuncRef()
             let tableElemType = b.type(of: table).wasmTableType!.elementType
             assert(elementSegmentType.Is(tableElemType))
 
-            let addrType =
-                b.type(of: table).wasmTableType!.isTable64 ? ILType.wasmi64 : ILType.wasmi32
+            let addrType = b.type(of: table).wasmTableType!.addrType
             b.emit(
                 WasmTableInit(),
                 withInputs: [
-                    elementSegment, table, tableOffset, elementSegmentOffset, nrOfElementsToUpdate,
+                    elementSegment, table, tableOffset, elementSegmentOffset, elementCount,
                 ],
                 types: [
                     .wasmElementSegment(), .object(ofGroup: "WasmTable"), addrType, .wasmi32,
@@ -5656,12 +5638,26 @@ public class ProgramBuilder {
             assert(dstTableType.isTable64 == srcTableType.isTable64)
             assert(srcTableType.elementType.Is(dstTableType.elementType))
 
-            let addrType = dstTableType.isTable64 ? ILType.wasmi64 : ILType.wasmi32
+            let addrType = dstTableType.addrType
             b.emit(
                 WasmTableCopy(), withInputs: [dstTable, srcTable, dstOffset, srcOffset, count],
                 types: [
                     .object(ofGroup: "WasmTable"), .object(ofGroup: "WasmTable"), addrType,
                     addrType, addrType,
+                ])
+        }
+
+        public func wasmTableFill(
+            table: Variable, offset: Variable, value: Variable, elementCount: Variable
+        ) {
+            let tableType = b.type(of: table).wasmTableType!
+            assert(b.type(of: value).Is(tableType.elementType))
+
+            b.emit(
+                WasmTableFill(), withInputs: [table, offset, value, elementCount],
+                types: [
+                    .object(ofGroup: "WasmTable"), tableType.addrType, tableType.elementType,
+                    tableType.addrType,
                 ])
         }
 
@@ -6283,7 +6279,7 @@ public class ProgramBuilder {
                         if type.wasmReferenceType!.nullability {
                             return wasmRefNull(type: type)
                         }
-                    case .Index(let desc, _):
+                    case .Index(let desc, let isExact):
                         let nullable = type.wasmReferenceType!.nullability
                         if probability(0.5) || !nullable, let desc = desc.get() {
                             let abstractSuper = desc.abstractHeapSupertype!.heapType
@@ -6301,12 +6297,10 @@ public class ProgramBuilder {
                                     b.jsTyper.getWasmTypeDef(for: type), structDesc)
                             }
                             if abstractSuper == .WasmFunc {
-                                let signatureType = b.type(of: b.jsTyper.getWasmTypeDef(for: type))
-                                if let f =
-                                    (b.findVariable {
-                                        b.type(of: $0).wasmFunctionDef?.signatureType
-                                            == signatureType
-                                    })
+                                // Functions with a sub type signature are valid as well, unless an
+                                // exact reference is requested.
+                                if let f = b.findWasmFunctionDef(
+                                    withSignature: desc, isExact: isExact)
                                 {
                                     return wasmRefFunc(f)
                                 }
@@ -6342,10 +6336,11 @@ public class ProgramBuilder {
         public func wasmSelect(on condition: Variable, trueValue: Variable, falseValue: Variable)
             -> Variable
         {
-            let lhsType = b.type(of: trueValue)
+            let type = b.type(of: trueValue) | b.type(of: falseValue)
+            assert(type.Is(.wasmAnything))
             return b.emit(
                 WasmSelect(), withInputs: [trueValue, falseValue, condition],
-                types: [lhsType, lhsType, .wasmi32]
+                types: [type, type, .wasmi32]
             ).output
         }
 
@@ -6532,6 +6527,33 @@ public class ProgramBuilder {
         @discardableResult
         public func wasmArrayNewDefault(arrayType: Variable, size: Variable) -> Variable {
             return b.emit(WasmArrayNewDefault(), withInputs: [arrayType, size]).output
+        }
+
+        @discardableResult
+        public func wasmArrayNewData(
+            arrayType: Variable, dataSegment: Variable, offset: Variable, size: Variable
+        ) -> Variable {
+            let arrayDesc = b.jsTyper.getTypeDescription(of: arrayType) as! WasmArrayTypeDescription
+            assert(!arrayDesc.elementType.isWasmReferenceType)
+            return b.emit(
+                WasmArrayNewData(),
+                withInputs: [arrayType, dataSegment, offset, size],
+                types: [.wasmTypeDef(), .wasmDataSegment(), .wasmi32, .wasmi32]
+            ).output
+        }
+
+        @discardableResult
+        public func wasmArrayNewElem(
+            arrayType: Variable, elementSegment: Variable, offset: Variable, size: Variable
+        ) -> Variable {
+            let arrayDesc = b.jsTyper.getTypeDescription(of: arrayType) as! WasmArrayTypeDescription
+            // TODO(bettscheider): Support more types than funcrefs.
+            assert(arrayDesc.elementType == .wasmFuncRef())
+            return b.emit(
+                WasmArrayNewElem(),
+                withInputs: [arrayType, elementSegment, offset, size],
+                types: [.wasmTypeDef(), .wasmElementSegment(), .wasmi32, .wasmi32]
+            ).output
         }
 
         @discardableResult
@@ -7009,6 +7031,82 @@ public class ProgramBuilder {
                 (type(of: v).wasmTypeDefinition?.description as? WasmSignatureTypeDescription)?
                 .isAdHoc == true
             return type(of: v).Is(.wasmTypeDef()) && !isAdHocSignature
+        }
+    }
+
+    /// Finds a random signature type definition from a type group that can be used as the
+    /// signature of a new Wasm function. Differently to ad hoc signatures, these signature types
+    /// can have super and sub types, so the function can be used as an instance of a super type at
+    /// runtime (e.g., in casts or when called through the signature of a super type).
+    public func randomWasmFunctionSignatureTypeDef() -> Variable? {
+        let isUsable = { (v: Variable) -> Bool in
+            guard
+                let desc = self.type(of: v).wasmTypeDefinition?.description
+                    as? WasmSignatureTypeDescription,
+                !desc.isAdHoc, !desc.hasUnresolvedSelfReferences()
+            else { return false }
+            let signature = desc.signature
+            // Functions with simd128 parameters or results can't be called from JS.
+            // TODO(mliedtke): They could be exported and then imported by another Wasm module once
+            // we preserve the correct import type. Allow these signatures once we stop losing
+            // the signature data when exporting the function to JS.
+            if (signature.parameterTypes + signature.outputTypes).contains(.wasmSimd128) {
+                return false
+            }
+            // The function needs to be able to produce its results.
+            return signature.outputTypes.allSatisfy { outputType in
+                // The parameters are visible in the whole function body, so they can be returned.
+                if signature.parameterTypes.contains(where: { $0.Is(outputType) }) {
+                    return true
+                }
+                // Otherwise the result has to be generated. As for ad hoc signatures, this is only
+                // done for non-reference types and nullable references.
+                if ILType.wasmNonRefValueTypes.contains(outputType) {
+                    return true
+                }
+                guard let refType = outputType.wasmReferenceType else { return false }
+                // TODO(pawkra): generateRandomWasmVar() doesn't support shared references yet.
+                if case .Abstract(let heapTypeInfo) = refType.kind, heapTypeInfo.shared {
+                    return false
+                }
+                return refType.nullability
+            }
+        }
+        // Prefer signatures with a super type, so that functions with a sub type signature exist.
+        if probability(0.5),
+            let def = findVariable(satisfying: {
+                self.type(of: $0).wasmTypeDefinition?.description?.concreteHeapSupertype != nil
+                    && isUsable($0)
+            })
+        {
+            return def
+        }
+        return findVariable(satisfying: isUsable)
+    }
+
+    func findWasmFunctionDef(withSignature desc: WasmTypeDescription, isExact: Bool) -> Variable? {
+        findVariable {
+            guard
+                let functionDesc = self.type(of: $0).wasmFunctionDef?.signatureType?
+                    .wasmTypeDefinition?.description
+            else { return false }
+            return isExact ? functionDesc == desc : desc.subsumes(functionDesc)
+        }
+    }
+
+    /// Finds a random visible type definition of a proper super type of the type defined by
+    /// `typeDef` that satisfies the given filter.
+    public func randomWasmSupertypeDef(
+        of typeDef: Variable, satisfying filter: (Variable) -> Bool = { _ in true }
+    ) -> Variable? {
+        guard let desc = type(of: typeDef).wasmTypeDefinition?.description,
+            desc.concreteHeapSupertype != nil
+        else { return nil }
+        return findVariable {
+            guard let superDesc = self.type(of: $0).wasmTypeDefinition?.description,
+                superDesc != desc, superDesc.subsumes(desc)
+            else { return false }
+            return filter($0)
         }
     }
 
@@ -8024,7 +8122,9 @@ public class ProgramBuilder {
             activeWasmModule!.setModuleVariable(variable: instr.output)
             activeWasmModule = nil
         case .endWasmFunction:
-            activeWasmModule!.methods.append("w\(activeWasmModule!.methods.count)")
+            activeWasmModule!.methods.append(
+                WasmModuleInterface.exportName(
+                    of: .function, index: activeWasmModule!.methods.count, isImport: false))
         case .wasmDefineGlobal(_),
             .wasmDefineTable(_),
             .wasmDefineMemory(_),

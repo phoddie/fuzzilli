@@ -19,25 +19,6 @@ import Testing
 
 struct MinimizerTests {
 
-    @Test func testMinimizationLimit() {
-        let evaluator = EvaluatorForMinimizationTests()
-        let fuzzer = makeMockFuzzer(evaluator: evaluator)
-        fuzzer.sync {
-            let b = fuzzer.makeBuilder()
-
-            for _ in 0..<10 {
-                b.buildPrefix()
-                b.build(n: 70)
-
-                let preMinimization = b.finalize()
-                let limit = 0.1
-
-                let result = minimize(preMinimization, with: fuzzer, limit: limit)
-                #expect(result.size >= Int(Double(preMinimization.size) * limit))
-            }
-        }
-    }
-
     @Test func testInstructionSimplifierGuardedOperation() {
         let evaluator = EvaluatorForMinimizationTests()
         let fuzzer = makeMockFuzzer(evaluator: evaluator)
@@ -1435,6 +1416,78 @@ struct MinimizerTests {
         }
     }
 
+    @Test func testLoopConversionStopsAtFirstTimeout() {
+        class TimingOutScriptRunner: MockScriptRunner {
+            override func run(_ script: String, withTimeout timeout: UInt32) -> Execution {
+                return MockExecution(
+                    outcome: .timedOut, stdout: "", stderr: "", fuzzout: "", execTime: 0.1)
+            }
+        }
+        let fuzzer = makeMockFuzzer(runner: TimingOutScriptRunner())
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.buildWhileLoop({ b.loadBool(true) }) {}
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: b.finalize().code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+
+            LoopSimplifier().reduce(with: helper)
+
+            // Only the first iteration count is tried.
+            #expect(helper.totalReductions == 1)
+        }
+    }
+
+    @Test func testForLoopConversionRedirectsWritesToInitialValues() {
+        let updates: [(ProgramBuilder, [Variable]) -> Void] = [
+            // i++
+            { b, v in b.unary(.PostInc, v[0]) },
+            // i++, j--
+            { b, v in
+                b.unary(.PostInc, v[0])
+                b.unary(.PostDec, v[1])
+            },
+            // j--
+            { b, v in b.unary(.PostDec, v[1]) },
+            // j = 5
+            { b, v in b.reassign(variable: v[1], value: b.loadInt(5)) },
+            // j -= 1
+            { b, v in b.reassign(variable: v[1], value: b.loadInt(1), with: .Sub) },
+            // [j] = []
+            { b, v in b.destruct(b.createArray(with: []), selecting: [0], into: [v[1]]) },
+        ]
+        for update in updates {
+            let fuzzer = makeMockFuzzer(evaluator: EvaluatorForMinimizationTests())
+            fuzzer.sync {
+                let b = fuzzer.makeBuilder()
+                // for (let i = 0, j = 10; i < j; update) { f(i, j); }
+                var f = b.createNamedVariable(forBuiltin: "f")
+                b.buildForLoop(
+                    { [b.loadInt(0), b.loadInt(10)] },
+                    { v in b.compare(v[0], with: v[1], using: .lessThan) },
+                    { v in update(b, v) }
+                ) { v in b.callFunction(f, withArgs: v) }
+                let helper = MinimizationHelper(
+                    for: ProgramAspects(outcome: .succeeded), forCode: b.finalize().code,
+                    of: fuzzer, runningOnFuzzerQueue: true)
+
+                LoopSimplifier().reduce(with: helper)
+                helper.removeNops()
+
+                // Reads of i and j use the counter k, writes use their initial values i0 and j0:
+                // let i0 = 0, j0 = 10; for (let k = 0; k < 5; k++) { k < k; f(k, k); update }
+                f = b.createNamedVariable(forBuiltin: "f")
+                let initialValues = [b.loadInt(0), b.loadInt(10)]
+                b.buildRepeatLoop(n: 5) { k in
+                    b.compare(k, with: k, using: .lessThan)
+                    b.callFunction(f, withArgs: [k, k])
+                    update(b, initialValues)
+                }
+                #expect(Program(code: helper.code) == b.finalize())
+            }
+        }
+    }
+
     @Test func testNestedLoopMerging1() {
         let evaluator = EvaluatorForMinimizationTests()
         let fuzzer = makeMockFuzzer(evaluator: evaluator)
@@ -1620,8 +1673,10 @@ struct MinimizerTests {
         fuzzer.sync {
             let b = fuzzer.makeBuilder()
 
-            // Build input program to be minimized.
-            var o = b.createNamedVariable(forBuiltin: "TheArray")
+            // Build input program to be minimized. The source has to be a real array as array
+            // destructuring is only simplified into GetElement operations if the source is
+            // statically known to be an array, see testDestructuringSimplificationOfUnknownIterable.
+            var o = b.createArray(with: [])
             let vars = b.destruct(o, selecting: [0, 3, 4])
             var print = b.createNamedVariable(forBuiltin: "print")
             evaluator.nextInstructionIsImportant(in: b)
@@ -1630,7 +1685,7 @@ struct MinimizerTests {
             let originalProgram = b.finalize()
 
             // Build expected output program.
-            o = b.createNamedVariable(forBuiltin: "TheArray")
+            o = b.createArray(with: [])
             let val0 = b.getElement(0, of: o)
             let val3 = b.getElement(3, of: o)
             let val4 = b.getElement(4, of: o)
@@ -1652,39 +1707,242 @@ struct MinimizerTests {
         }
     }
 
-    @Test func testDestructuringSimplificationWithRest() {
-        let evaluator = EvaluatorForMinimizationTests()
-        let fuzzer = makeMockFuzzer(evaluator: evaluator)
-        fuzzer.sync {
-            let b = fuzzer.makeBuilder()
+    @Test func testDestructuringSimplificationWithArrayRest() {
+        // A rest element is not equivalent to element loads: Array.prototype.slice preserves holes
+        // and respects Symbol.species:
+        //   const a = [1, , 3];
+        //   let [x, ...r] = a;  =/=  const x = a[0]; const r = a.slice(1);
+        testMultiInstructionSimplification(of: { b in
+            b.destruct(b.createArray(with: []), selecting: [0, 2], lastIsRest: true)
+        })
+    }
 
-            // Build input program to be minimized.
-            var o = b.createNamedVariable(forBuiltin: "TheArray")
-            let vars = b.destruct(o, selecting: [0, 2], lastIsRest: true)
+    @Test func testDestructuringSimplificationOfUnknownIterable() {
+        // Array destructuring uses the iterator protocol while GetElement performs an indexed load:
+        //   const theSet = new Set([42]);
+        //   let [v] = theSet;  =/=  const v = theSet[0];
+        testMultiInstructionSimplification(of: { b in
+            b.destruct(b.createNamedVariable(forBuiltin: "TheIterable"), selecting: [0, 1])
+        })
+    }
 
-            var print = b.createNamedVariable(forBuiltin: "print")
-            evaluator.nextInstructionIsImportant(in: b)
-            b.callFunction(print, withArgs: [vars[0], vars[1]])
+    @Test func testDestructuringSimplificationWithObjectRest() {
+        // A rest element copies every own enumerable property except the ones named by the pattern:
+        //   let {"foo": v1, ...v2} = o;  =/=  const v1 = o.foo; let {...v2} = o;
+        testMultiInstructionSimplification(of: { b in
+            b.destruct(
+                b.createNamedVariable(forBuiltin: "TheObject"), selecting: ["foo"],
+                hasRestElement: true)
+        })
+    }
 
-            let originalProgram = b.finalize()
+    @Test func testDestructuringSimplificationWithDefaultValue() {
+        // let {"foo": v = 42} = o; The default value is only used if the loaded value is undefined,
+        // which would require branching.
+        let pattern = objectPattern([("foo", .flatBinding)], hasDefaultValue: true)
+        testMultiInstructionSimplification(of: { b in
+            let o = b.createNamedVariable(forBuiltin: "TheObject")
+            b.destruct(o, using: pattern, defaultValues: [b.loadInt(42)])
+        })
+    }
 
-            // Build expected output program.
-            o = b.createNamedVariable(forBuiltin: "TheArray")
-            let e0 = b.getElement(0, of: o)
-            let restVars = b.destruct(o, selecting: [2], lastIsRest: true)
+    @Test func testDestructuringSimplificationOfNestedPattern() {
+        // let {"foo": {"bar": v}} = o;
+        let pattern = objectPattern([("foo", .pattern(objectPattern([("bar", .flatBinding)])))])
+        testMultiInstructionSimplification(
+            of: { b in
+                b.destruct(b.createNamedVariable(forBuiltin: "TheObject"), using: pattern)
+            },
+            into: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                b.getProperty("bar", of: b.getProperty("foo", of: o))
+            })
+    }
 
-            print = b.createNamedVariable(forBuiltin: "print")
-            b.callFunction(print, withArgs: [e0, restVars[0]])
+    @Test func testDestructSimplificationOfArray() {
+        // The source has to be a real array, see testDestructuringSimplificationOfUnknownIterable.
+        testMultiInstructionSimplification(
+            of: { b in
+                let a = b.createArray(with: [])
+                b.destruct(a, selecting: [0, 1])
+            },
+            into: { b in
+                let a = b.createArray(with: [])
+                b.getElement(0, of: a)
+                b.getElement(1, of: a)
+            })
+    }
 
-            let expectedProgram = b.finalize()
+    @Test func testDestructAndReassignSimplification() {
+        testMultiInstructionSimplification(
+            of: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                b.destruct(o, selecting: ["foo", "bar"], into: [b.loadInt(42), b.loadInt(43)])
+            },
+            into: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                let v1 = b.loadInt(42)
+                let v2 = b.loadInt(43)
+                b.reassign(variable: v1, value: b.getProperty("foo", of: o))
+                b.reassign(variable: v2, value: b.getProperty("bar", of: o))
+            })
+    }
 
-            // See testDestructuringSimplification2 for why these are marked important.
-            evaluator.operationIsImportant(Destruct.self)
-            evaluator.operationIsImportant(GetElement.self)
+    @Test func testDestructAndReassignSimplificationWithObjectRest() {
+        // See testDestructuringSimplificationWithObjectRest.
+        testMultiInstructionSimplification(of: { b in
+            let o = b.createNamedVariable(forBuiltin: "TheObject")
+            b.destruct(
+                o, selecting: ["foo"], into: [b.loadInt(42), b.loadInt(43)], hasRestElement: true)
+        })
+    }
 
-            let actualProgram = minimize(originalProgram, with: fuzzer)
-            #expect(actualProgram == expectedProgram)
-        }
+    @Test func testDestructAndReassignSimplificationWithArrayRest() {
+        // See testDestructuringSimplificationWithArrayRest.
+        testMultiInstructionSimplification(of: { b in
+            let a = b.createArray(with: [])
+            b.destruct(
+                a, selecting: [0, 2], into: [b.loadInt(42), b.loadInt(43)], lastIsRest: true)
+        })
+    }
+
+    @Test func testDestructAndReassignSimplificationOfArray() {
+        // The source has to be a real array, see testDestructuringSimplificationOfUnknownIterable.
+        testMultiInstructionSimplification(
+            of: { b in
+                let a = b.createArray(with: [])
+                b.destruct(a, selecting: [0, 1], into: [b.loadInt(42), b.loadInt(43)])
+            },
+            into: { b in
+                let a = b.createArray(with: [])
+                let v1 = b.loadInt(42)
+                let v2 = b.loadInt(43)
+                b.reassign(variable: v1, value: b.getElement(0, of: a))
+                b.reassign(variable: v2, value: b.getElement(1, of: a))
+            })
+    }
+
+    @Test func testDestructAndReassignSimplificationOfNestedPattern() {
+        // ({"foo": {"bar": v}} = o);
+        let pattern = objectPattern([("foo", .pattern(objectPattern([("bar", .flatBinding)])))])
+        testMultiInstructionSimplification(
+            of: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                b.destruct(o, using: pattern, into: [b.loadInt(42)])
+            },
+            into: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                let v = b.loadInt(42)
+                b.reassign(
+                    variable: v, value: b.getProperty("bar", of: b.getProperty("foo", of: o)))
+            })
+    }
+
+    @Test func testDestructAndReassignSimplificationWithMemberTarget() {
+        // ({"foo": obj.p, "bar": v} = o). `obj.p` is assigned before `o.bar` is loaded, which is
+        // observable if `obj.p` is a setter or if `o` has getters.
+        let pattern = objectPattern([("foo", .property("p")), ("bar", .flatBinding)])
+        testMultiInstructionSimplification(
+            of: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                let obj = b.createNamedVariable(forBuiltin: "TheTarget")
+                b.destruct(o, using: pattern, into: [obj, b.loadInt(42)])
+            },
+            into: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                let obj = b.createNamedVariable(forBuiltin: "TheTarget")
+                let v = b.loadInt(42)
+                b.setProperty("p", of: obj, to: b.getProperty("foo", of: o))
+                b.reassign(variable: v, value: b.getProperty("bar", of: o))
+            })
+    }
+
+    @Test func testDestructAndReassignSimplificationWithComputedAndElementTargets() {
+        // ({"foo": obj[k], "bar": arr[0]} = o);
+        let pattern = objectPattern([("foo", .computedProperty), ("bar", .element(0))])
+        testMultiInstructionSimplification(
+            of: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                let obj = b.createNamedVariable(forBuiltin: "TheTarget")
+                let k = b.loadString("prop")
+                let arr = b.createArray(with: [])
+                b.destruct(o, using: pattern, into: [obj, k, arr])
+            },
+            into: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                let obj = b.createNamedVariable(forBuiltin: "TheTarget")
+                let k = b.loadString("prop")
+                let arr = b.createArray(with: [])
+                b.setComputedProperty(k, of: obj, to: b.getProperty("foo", of: o))
+                b.setElement(0, of: arr, to: b.getProperty("bar", of: o))
+            })
+    }
+
+    @Test func testDestructAndReassignSimplificationWithPrivateAndSuperTargets() {
+        // ({"foo": this.#p, "bar": super.p, "baz": super[k]} = o);
+        let pattern = objectPattern([
+            ("foo", .privateProperty("p")),
+            ("bar", .superProperty("p")),
+            ("baz", .superComputedProperty),
+        ])
+        testMultiInstructionSimplification(
+            of: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                let k = b.loadString("prop")
+                b.buildClassDefinition { cls in
+                    cls.addPrivateInstanceProperty("p")
+                    cls.addInstanceMethod("m", with: .parameters(n: 0)) { args in
+                        b.destruct(o, using: pattern, into: [args[0], k])
+                    }
+                }
+            },
+            into: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                let k = b.loadString("prop")
+                b.buildClassDefinition { cls in
+                    cls.addPrivateInstanceProperty("p")
+                    cls.addInstanceMethod("m", with: .parameters(n: 0)) { args in
+                        b.setPrivateProperty("p", of: args[0], to: b.getProperty("foo", of: o))
+                        b.setSuperProperty("p", to: b.getProperty("bar", of: o))
+                        b.setComputedSuperProperty(k, to: b.getProperty("baz", of: o))
+                    }
+                }
+            })
+    }
+
+    @Test func testDestructAndReassignSimplificationOfSourceTarget() {
+        // ({"foo": o, "bar": v, "baz": o} = o). The operation evaluates its source only once, so a
+        // copy is needed: subsequent loads must read from the copy rather than the reassigned `o`,
+        // while all reassignments still write to the original `o`.
+        testMultiInstructionSimplification(
+            of: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                b.destruct(o, selecting: ["foo", "bar", "baz"], into: [o, b.loadInt(42), o])
+            },
+            into: { b in
+                let o = b.createNamedVariable(forBuiltin: "TheObject")
+                let v = b.loadInt(42)
+                let source = b.dup(o)
+                b.reassign(variable: o, value: b.getProperty("foo", of: source))
+                b.reassign(variable: v, value: b.getProperty("bar", of: source))
+                b.reassign(variable: o, value: b.getProperty("baz", of: source))
+            })
+    }
+
+    @Test func testDestructAndReassignSimplificationOfArraySourceTarget() {
+        testMultiInstructionSimplification(
+            of: { b in
+                let a = b.createArray(with: [b.loadInt(1), b.loadInt(2)])
+                let v = b.loadInt(42)
+                b.destruct(a, selecting: [0, 1], into: [a, v])
+            },
+            into: { b in
+                let a = b.createArray(with: [b.loadInt(1), b.loadInt(2)])
+                let v = b.loadInt(42)
+                let source = b.dup(a)
+                b.reassign(variable: a, value: b.getElement(0, of: source))
+                b.reassign(variable: v, value: b.getElement(1, of: source))
+            })
     }
 
     @Test func testVariableDeduplication() {
@@ -2771,7 +3029,7 @@ struct MinimizerTests {
                         signature: [.wasmi32] => [.wasmi32], indexTypes: [])
                     let structType = b.wasmDefineStructType(
                         fields: [
-                            .init(type: .wasmRef(.Index(), nullability: true), mutability: true)
+                            .init(type: .anyIndexRef, mutability: true)
                         ],
                         indexTypes: [signature])
                     return [signature, structType]
@@ -2794,7 +3052,7 @@ struct MinimizerTests {
                         signature: [.wasmi32] => [.wasmi32], indexTypes: [])
                     let structType = b.wasmDefineStructType(
                         fields: [
-                            .init(type: .wasmRef(.Index(), nullability: true), mutability: true)
+                            .init(type: .anyIndexRef, mutability: true)
                         ],
                         indexTypes: [signature])
                     return [signature, structType]
@@ -2837,11 +3095,11 @@ struct MinimizerTests {
                     return [
                         // Only used by an unimportant instruction.
                         b.wasmDefineArrayType(
-                            elementType: .wasmRef(.Index(), nullability: false), mutability: false,
+                            elementType: .anyNonNullableIndexRef, mutability: false,
                             indexType: typeGroupA[2]),
                         // Needed for an important instruction, shall not be removed.
                         b.wasmDefineArrayType(
-                            elementType: .wasmRef(.Index(), nullability: true), mutability: true,
+                            elementType: .anyIndexRef, mutability: true,
                             indexType: typeGroupA[1]),
                     ]
                 }
@@ -2866,7 +3124,7 @@ struct MinimizerTests {
                 let typeGroupB = b.wasmDefineTypeGroup {
                     return [
                         b.wasmDefineArrayType(
-                            elementType: .wasmRef(.Index(), nullability: true), mutability: true,
+                            elementType: .anyIndexRef, mutability: true,
                             indexType: typeGroupA[0])
                     ]
                 }
@@ -3061,7 +3319,7 @@ struct MinimizerTests {
 
     // Helper function to perform the minimization.
     func minimize(
-        _ program: Program, with fuzzer: Fuzzer, limit: Double = 0.0,
+        _ program: Program, with fuzzer: Fuzzer,
         performPostprocessing: Bool = true
     ) -> Program {
         guard let evaluator = fuzzer.evaluator as? EvaluatorForMinimizationTests else {
@@ -3070,7 +3328,7 @@ struct MinimizerTests {
         evaluator.setOriginalProgram(program)
         let dummyAspects = ProgramAspects(outcome: .succeeded)
         return fuzzer.minimizer.minimize(
-            program, withAspects: dummyAspects, limit: limit,
+            program, withAspects: dummyAspects,
             performPostprocessing: performPostprocessing)
     }
 
@@ -3120,7 +3378,7 @@ struct MinimizerTests {
                 let fwd = b.wasmDefineForwardOrSelfReference()
                 evaluator.nextInstructionIsImportant(in: b)
                 let arrayType = b.wasmDefineArrayType(
-                    elementType: .wasmRef(.Index(), nullability: true), mutability: true,
+                    elementType: .anyIndexRef, mutability: true,
                     indexType: fwd
                 )
                 let structType = b.wasmDefineStructType(
@@ -3625,7 +3883,7 @@ struct MinimizerTests {
                 let wg0 = buildExportingModule(with: b)
 
                 b.buildWasmModule { wasmModule in
-                    let unresolvedType = ILType.wasmRef(.Index(), nullability: true)
+                    let unresolvedType = ILType.anyIndexRef
                     wasmModule.addWasmFunction(
                         with: [] => [.wasmi32, unresolvedType], indexTypes: [structType]
                     ) { function, functionLabel, _ in
@@ -3662,7 +3920,7 @@ struct MinimizerTests {
                 let wg0 = buildExportingModule(with: b)
 
                 b.buildWasmModule { wasmModule in
-                    let unresolvedType = ILType.wasmRef(.Index(), nullability: true)
+                    let unresolvedType = ILType.anyIndexRef
                     wasmModule.addWasmFunction(
                         with: [] => [.wasmi32, unresolvedType], indexTypes: [structType]
                     ) { function, functionLabel, _ in
@@ -3677,6 +3935,28 @@ struct MinimizerTests {
                         let s = function.wasmStructNew(
                             structType: structType, fields: [function.consti32(0)])
                         return [isNull, s]
+                    }
+                }
+            }
+        ),
+        WasmCrossModuleGlobalMinimizationTestCase(
+            name: "wasmSelect",
+            build: { b in
+                let wg0 = buildExportingModule(
+                    with: b,
+                    unusedGlobal: .wasmi64(0),
+                    usedGlobal: .wasmi32(0)
+                )
+
+                b.buildWasmModule { wasmModule in
+                    wasmModule.addWasmFunction(with: [] => [.wasmi64]) { function, _, _ in
+                        let loaded = function.wasmLoadGlobal(globalVariable: wg0)
+                        let selected = function.wasmSelect(
+                            on: function.consti32(1),
+                            trueValue: loaded,
+                            falseValue: function.consti64(0)
+                        )
+                        return [selected]
                     }
                 }
             }
@@ -3700,6 +3980,155 @@ struct MinimizerTests {
 
             let reducer = GenericInstructionReducer()
             reducer.reduce(with: helper)
+        }
+    }
+
+    /// Returns `outcome` with the run times in `execTimes` (10 ms when empty) and records the timeouts.
+    class RecordingScriptRunner: MockScriptRunner {
+        var outcome = ExecutionOutcome.succeeded
+        var execTimes = [TimeInterval]()
+        var timeouts = [UInt32]()
+
+        override func run(_ script: String, withTimeout timeout: UInt32) -> Execution {
+            timeouts.append(timeout)
+            let execTime = execTimes.isEmpty ? 0.01 : execTimes.removeFirst()
+            return MockExecution(
+                outcome: outcome, stdout: "", stderr: "", fuzzout: "", execTime: execTime)
+        }
+    }
+
+    /// Like ProgramCoverageEvaluator, but only compares the outcome.
+    class OutcomeEvaluator: MockEvaluator {
+        weak var fuzzer: Fuzzer?
+
+        override func initialize(with fuzzer: Fuzzer) {
+            self.fuzzer = fuzzer
+        }
+
+        override func hasAspects(_ execution: Execution, _ aspects: ProgramAspects) -> Bool {
+            return execution.outcome == aspects.outcome
+        }
+
+        override func computeAspectIntersection(
+            of program: Program, with aspects: ProgramAspects
+        ) -> ProgramAspects? {
+            let execution = fuzzer!.execute(program, purpose: .checkForDeterministicBehavior)
+            return execution.outcome == aspects.outcome ? aspects : nil
+        }
+    }
+
+    @Test func testCandidateTimeoutFollowsTheParentRunTime() {
+        let runner = RecordingScriptRunner()
+        let fuzzer = makeMockFuzzer(runner: runner, evaluator: OutcomeEvaluator())
+        let maxTimeout = fuzzer.config.timeout * 2
+        fuzzer.sync {
+            let code = fuzzer.makeBuilder().finalize().code
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+
+            // 2 × the slowest run of the last commit + 50 ms.
+            runner.execTimes = [0.02, 0.03, 0.01, 0.1, 0.24]
+            helper.testAndCommit(code, numExecutions: 3)
+            helper.testAndCommit(code)
+            helper.testAndCommit(code)
+            helper.testAndCommit(code)
+            #expect(runner.timeouts == [maxTimeout, maxTimeout, maxTimeout, 110, 250, maxTimeout])
+
+            // Crash minimization keeps the fixed timeout.
+            let crashHelper = MinimizationHelper(
+                for: ProgramAspects(outcome: .crashed(11)), forCode: code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            runner.outcome = .crashed(11)
+            runner.timeouts = []
+            crashHelper.testAndCommit(code)
+            crashHelper.testAndCommit(code)
+            #expect(runner.timeouts == [maxTimeout, maxTimeout])
+        }
+    }
+
+    @Test func testDifferentialFuzzingKeepsTheFixedTimeout() {
+        let runner = RecordingScriptRunner()
+        runner.outcome = .failed(1)  // Skips the reference run.
+        let fuzzer = makeMockFuzzer(runner: runner, referenceRunner: MockScriptRunner())
+        fuzzer.sync {
+            let code = fuzzer.makeBuilder().finalize().code
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: code, of: fuzzer,
+                runningOnFuzzerQueue: true, parentExecTime: 0.01)
+
+            helper.testAndCommit(code)
+
+            #expect(runner.timeouts == [fuzzer.config.timeout * 2])
+        }
+    }
+
+    @Test func testFirstParentRunTimeIsTheSlowestKnownRun() {
+        let runner = RecordingScriptRunner()
+        let fuzzer = makeMockFuzzer(runner: runner, evaluator: OutcomeEvaluator())
+        let minimized = DispatchSemaphore(value: 0)
+        fuzzer.sync {
+            fuzzer.registerEventListener(for: fuzzer.events.InterestingProgramFound) { _ in
+                minimized.signal()
+            }
+        }
+
+        // The slowest of the original run and the 5 determinism runs sets the first timeout,
+        // and doesn't carry over to the next sample.
+        for (originalRun, firstTimeout) in [(0.03, 110), (0.005, 90)] as [(TimeInterval, UInt32)] {
+            fuzzer.sync {
+                runner.timeouts = []
+                runner.execTimes = [0.01, 0.02, 0.01, 0.01, 0.01]
+                let b = fuzzer.makeBuilder()
+                b.loadInt(42)
+                fuzzer.processMaybeInteresting(
+                    b.finalize(), havingAspects: ProgramAspects(outcome: .succeeded),
+                    origin: .local, withExectime: originalRun)
+            }
+            #expect(minimized.wait(timeout: .now() + 5) == .success)
+            #expect(runner.timeouts.dropFirst(5).first == firstTimeout)
+        }
+    }
+
+    /// An `.object` pattern with one property per (key, target) pair.
+    private func objectPattern(
+        _ properties: [(String, DestructuringPattern.Target)], hasDefaultValue: Bool = false
+    ) -> DestructuringPattern {
+        return .object(
+            .init(
+                properties: properties.map {
+                    .init(key: .string($0.0), target: $0.1, hasDefaultValue: hasDefaultValue)
+                }, hasRestElement: false))
+    }
+
+    /// Runs `simplifyMultiInstructions` on the program built by `build` and compares the result
+    /// against the program built by `expected`. A nil `expected` means the program must not change.
+    private func testMultiInstructionSimplification(
+        of build: (ProgramBuilder) -> Void, into expected: ((ProgramBuilder) -> Void)? = nil
+    ) {
+        let fuzzer = makeMockFuzzer(evaluator: AlwaysAcceptingEvaluator())
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            build(b)
+            let originalProgram = b.finalize()
+
+            var expectedProgram = originalProgram
+            if let expected {
+                expected(b)
+                expectedProgram = b.finalize()
+            }
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: originalProgram.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            InstructionSimplifier().simplifyMultiInstructions(with: helper)
+            let actualProgram = Program(with: helper.finalize())
+
+            #expect(helper.didReduce == (expected != nil))
+            #expect(
+                expectedProgram == actualProgram,
+                "Expected:\n\(FuzzILLifter().lift(expectedProgram))Actual:\n\(FuzzILLifter().lift(actualProgram))"
+            )
         }
     }
 }

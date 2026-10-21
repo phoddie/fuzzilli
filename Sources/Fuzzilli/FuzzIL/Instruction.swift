@@ -34,9 +34,6 @@ public struct Instruction {
     /// limited by the fact that variables are UInt16 internally.
     private var indexValue: UInt16 = UInt16.max
 
-    /// The flags associated with this instruction, right now these are mainly used during minimization.
-    public var flags: Self.Flags
-
     /// The number of input variables of this instruction.
     public var numInputs: Int {
         return op.numInputs
@@ -250,7 +247,7 @@ public struct Instruction {
     }
 
     public init<Variables: Collection>(
-        _ op: Operation, inouts: Variables, index: Int? = nil, flags: Self.Flags = .empty
+        _ op: Operation, inouts: Variables, index: Int? = nil
     ) where Variables.Element == Variable {
         assert(op.numInputs + op.numOutputs + op.numInnerOutputs == inouts.count)
         self.op = op
@@ -258,7 +255,6 @@ public struct Instruction {
         if let idx = index {
             self.indexValue = UInt16(idx)
         }
-        self.flags = flags
     }
 
     public init(_ op: Operation, output: Variable) {
@@ -290,21 +286,6 @@ public struct Instruction {
         assert(op.numOutputs + op.numInnerOutputs == 0)
         assert(op.numInputs == 0)
         self.init(op, inouts: [])
-    }
-
-    /// Flags associated with an Instruction.
-    /// This can be useful to mark instructions in some way, for example during minimization.
-    public struct Flags: OptionSet, CaseIterable {
-        public static var allCases: [Instruction.Flags] = [.notRemovable]
-
-        public let rawValue: UInt16
-
-        public init(rawValue: UInt16) {
-            self.rawValue = rawValue
-        }
-        /// If this is set, the minimizer cannot remove this instruction.
-        public static let notRemovable = Self(rawValue: 1 << 0)
-        public static let empty = Self([])
     }
 }
 
@@ -785,12 +766,8 @@ extension Instruction: ProtobufConvertible {
                 }
             case .endClassDefinition:
                 $0.endClassDefinition = Fuzzilli_Protobuf_EndClassDefinition()
-            case .createArray(let op):
-                $0.createArray = Fuzzilli_Protobuf_CreateArray.with {
-                    if let elementGroupName = op.elementGroupName {
-                        $0.elementGroupName = elementGroupName
-                    }
-                }
+            case .createArray:
+                $0.createArray = Fuzzilli_Protobuf_CreateArray()
             case .createIntArray(let op):
                 $0.createIntArray = Fuzzilli_Protobuf_CreateIntArray.with { $0.values = op.values }
             case .createFloatArray(let op):
@@ -1324,13 +1301,8 @@ extension Instruction: ProtobufConvertible {
                 }
             case .print(_):
                 fatalError("Print operations should not be serialized")
-            case .createMap(let op):
-                $0.createMap = Fuzzilli_Protobuf_CreateMap.with {
-                    if let keyGroupName = op.keyGroupName, let valueGroupName = op.valueGroupName {
-                        $0.keyGroupName = keyGroupName
-                        $0.valueGroupName = valueGroupName
-                    }
-                }
+            case .createMap:
+                $0.createMap = Fuzzilli_Protobuf_CreateMap()
             // Wasm Operations
             case .consti64(let op):
                 $0.consti64 = Fuzzilli_Protobuf_Consti64.with { $0.value = op.value }
@@ -1541,6 +1513,8 @@ extension Instruction: ProtobufConvertible {
                 $0.wasmDropElementSegment = Fuzzilli_Protobuf_WasmDropElementSegment()
             case .wasmTableCopy(_):
                 $0.wasmTableCopy = Fuzzilli_Protobuf_WasmTableCopy()
+            case .wasmTableFill(_):
+                $0.wasmTableFill = Fuzzilli_Protobuf_WasmTableFill()
             case .wasmTableInit(_):
                 $0.wasmTableInit = Fuzzilli_Protobuf_WasmTableInit()
             case .wasmDefineMemory(let op):
@@ -1886,6 +1860,10 @@ extension Instruction: ProtobufConvertible {
                 $0.wasmArrayNewFixed = Fuzzilli_Protobuf_WasmArrayNewFixed()
             case .wasmArrayNewDefault(_):
                 $0.wasmArrayNewDefault = Fuzzilli_Protobuf_WasmArrayNewDefault()
+            case .wasmArrayNewData(_):
+                $0.wasmArrayNewData = Fuzzilli_Protobuf_WasmArrayNewData()
+            case .wasmArrayNewElem(_):
+                $0.wasmArrayNewElem = Fuzzilli_Protobuf_WasmArrayNewElem()
             case .wasmArrayLen(_):
                 $0.wasmArrayLen = Fuzzilli_Protobuf_WasmArrayLen()
             case .wasmArrayGet(let op):
@@ -2361,10 +2339,8 @@ extension Instruction: ProtobufConvertible {
             op = EndClassPrivateSetter()
         case .endClassDefinition:
             op = EndClassDefinition()
-        case .createArray(let p):
-            let elementGroupName = p.hasElementGroupName ? p.elementGroupName : nil
-            op = CreateArray(
-                numInitialValues: inouts.count - 1, elementGroupName: elementGroupName)
+        case .createArray:
+            op = CreateArray(numInitialValues: inouts.count - 1)
         case .createIntArray(let p):
             op = CreateIntArray(values: p.values)
         case .createFloatArray(let p):
@@ -2778,16 +2754,8 @@ extension Instruction: ProtobufConvertible {
             op = BindFunction(numInputs: inouts.count - 1)
         case .print(_):
             fatalError("Should not deserialize a Print instruction!")
-        case .createMap(let p):
-            var keyGroupName: String? = nil
-            var valueGroupName: String? = nil
-            if p.hasKeyGroupName && p.hasValueGroupName {
-                keyGroupName = p.keyGroupName
-                valueGroupName = p.valueGroupName
-            }
-            op = CreateMap(
-                numInitialValues: inouts.count - 1, keyGroupName: keyGroupName,
-                valueGroupName: valueGroupName)
+        case .createMap:
+            op = CreateMap(numInitialValues: inouts.count - 1)
 
         // Wasm cases
         case .beginWasmModule(_):
@@ -2945,6 +2913,8 @@ extension Instruction: ProtobufConvertible {
             op = WasmTableInit()
         case .wasmTableCopy(_):
             op = WasmTableCopy()
+        case .wasmTableFill(_):
+            op = WasmTableFill()
         case .wasmDefineMemory(let p):
             let maxPages = p.wasmMemory.hasMaxPages ? Int(p.wasmMemory.maxPages) : nil
             op = WasmDefineMemory(
@@ -3180,6 +3150,10 @@ extension Instruction: ProtobufConvertible {
             op = WasmArrayNewFixed(size: inouts.count - 2)
         case .wasmArrayNewDefault(_):
             op = WasmArrayNewDefault()
+        case .wasmArrayNewData(_):
+            op = WasmArrayNewData()
+        case .wasmArrayNewElem(_):
+            op = WasmArrayNewElem()
         case .wasmArrayLen(_):
             op = WasmArrayLen()
         case .wasmArrayGet(let p):

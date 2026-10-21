@@ -826,10 +826,6 @@ public struct ILType: Hashable {
         return wasmType as? WasmLabelType
     }
 
-    public var isWasmLabelType: Bool {
-        return wasmTagType != nil
-    }
-
     public var wasmReferenceType: WasmReferenceType? {
         return wasmType as? WasmReferenceType
     }
@@ -962,6 +958,18 @@ public struct ILType: Hashable {
     // Returns the same type but "unpacks" .wasmPackedI8 and .wasmPackedI16 to .wasmi32.
     public func unpacked() -> ILType {
         return isPacked() ? .wasmi32 : self
+    }
+
+    // Returns the byte size of a numeric, vector, or packed Wasm storage type, or nil for reference types.
+    public var wasmByteSize: Int? {
+        switch self {
+        case .wasmPackedI8: return 1
+        case .wasmPackedI16: return 2
+        case .wasmi32, .wasmf32: return 4
+        case .wasmi64, .wasmf64: return 8
+        case .wasmSimd128: return 16
+        default: return nil
+        }
     }
 
     //
@@ -1907,7 +1915,8 @@ class TypeExtension: Hashable {
         self.wasmExt = wasmExt
         self.receiver = receiver
         self.isEnumeration = isEnumeration
-        self.iterableElementType = iterableElementType
+        // Normalize `iterableElementType`. An iterable of `.jsAnything` is treated as unparameterized.
+        self.iterableElementType = iterableElementType == .jsAnything ? nil : iterableElementType
         self.exports = exports
         self.promiseResolvingTo = promiseResolvingTo
     }
@@ -2569,6 +2578,9 @@ public class WasmTableType: WasmTypeExtension {
     let limits: Limits
     let isTable64: Bool
     let knownEntrySignatures: [ILType]
+
+    /// The address type of this table, i.e. the type of its indices and sizes.
+    var addrType: ILType { isTable64 ? .wasmi64 : .wasmi32 }
 
     override func isEqual(to other: WasmTypeExtension) -> Bool {
         guard let other = other as? WasmTableType else { return false }

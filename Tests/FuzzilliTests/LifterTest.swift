@@ -1591,6 +1591,48 @@ struct LifterTests {
         }
     }
 
+    @Test func testRegExpFlagOrder() {
+        // Regexp flags must be emitted in a fixed order.
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+
+            let b = fuzzer.makeBuilder()
+
+            // All flags except the unicodeSets flag, which is mutually exclusive with unicode.
+            let allButUnicodeSets: RegExpFlags = [
+                .hasIndices, .global, .caseInsensitive, .multiline, .dotall, .unicode, .sticky,
+            ]
+            b.loadRegExp("a", allButUnicodeSets)
+            b.loadRegExp(
+                "b",
+                [
+                    .hasIndices, .global, .caseInsensitive, .multiline, .dotall, .unicodeSets,
+                    .sticky,
+                ])
+            // Subsets, to make sure the order doesn't depend on which flags are present.
+            b.loadRegExp("c", [.sticky, .global])
+            b.loadRegExp("d", [.unicode, .caseInsensitive])
+            b.loadRegExp("e", RegExpFlags())
+
+            let program = b.finalize()
+
+            let actual = fuzzer.lifter.lift(program)
+            let expected = """
+                /a/dgimsuy;
+                /b/dgimsvy;
+                /c/gy;
+                /d/iu;
+                /e/;
+
+                """
+
+            #expect(actual == expected)
+
+            // The string representation must also round-trip back to the same flags.
+            #expect(RegExpFlags.fromString(allButUnicodeSets.asString()) == allButUnicodeSets)
+        }
+    }
+
     @Test func testNestedCodeStrings() {
         let fuzzer = makeMockFuzzer()
         fuzzer.sync {
@@ -4892,7 +4934,7 @@ struct LifterTests {
                 // Note that index types use generic .Index() descriptions without a type
                 // description (as the operation doesn't know its inputs).
                 let arrayOfArrayi32 = b.wasmDefineArrayType(
-                    elementType: .wasmRef(.Index(), nullability: true),
+                    elementType: .anyIndexRef,
                     mutability: false,
                     indexType: forwardReference)
                 let arrayi32 = b.wasmDefineArrayType(elementType: .wasmi32, mutability: true)
@@ -4910,9 +4952,9 @@ struct LifterTests {
                         fields: [
                             // Note that index types use generic .Index() descriptions without a type
                             // description (as the operation doesn't know its inputs).
-                            .init(type: .wasmRef(.Index(), nullability: false), mutability: false),
+                            .init(type: .anyNonNullableIndexRef, mutability: false),
                             .init(type: .wasmi32, mutability: true),
-                            .init(type: .wasmRef(.Index(), nullability: true), mutability: true),
+                            .init(type: .anyIndexRef, mutability: true),
                         ],
                         indexTypes: [typeGroupArray[0], selfReference])
                 ]
@@ -5967,9 +6009,7 @@ struct LifterTests {
         }
     }
 
-    @Test(
-        .enabled(if: findWasmOptInPath() != nil, "wasm-opt required in PATH"),
-        .disabled("Flaky, see https://crbug.com/562311753"))
+    @Test(.enabled(if: findWasmOptInPath() != nil, "wasm-opt required in PATH"))
     func testBinaryenWasmGenerator() throws {
         let fuzzer = makeMockFuzzer()
         fuzzer.sync {
@@ -6078,6 +6118,15 @@ struct LifterTests {
                     hasRestElement: false))
             b.destruct(v2, using: p6, into: [])
 
+            // ({foo: obj.#priv} = obj) and with an inlined non-identifier target
+            let p7 = DestructuringPattern.object(
+                .init(
+                    properties: [.init(key: .string("foo"), target: .privateProperty("priv"))],
+                    hasRestElement: false))
+            b.destruct(v2, using: p7, into: [v2])
+            let v4 = b.binary(v2, v3, with: .LogicOr)
+            b.destruct(v2, using: p7, into: [v4])
+
             let program = b.finalize()
             let actual = fuzzer.lifter.lift(program)
 
@@ -6090,6 +6139,61 @@ struct LifterTests {
                 ({"foo":v2["Hello"]} = v2);
                 ({"foo":super.prop} = v2);
                 ({"foo":super[0]} = v2);
+                ({"foo":v2.#priv} = v2);
+                const t9 = v2 || v3;
+                ({"foo":t9.#priv} = v2);
+
+                """
+            #expect(actual == expected)
+        }
+    }
+
+    @Test func testLiftingAvoidsIdentifierCollisions() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let f = b.buildPlainFunction(with: .parameters(n: 1)) { args in
+                b.createNamedDisposableVariable("C3", args[0])
+            }
+            let cls = b.buildClassDefinition { _ in }
+            b.buildConstructor(with: .parameters(n: 0)) { _ in }
+            let gen = b.buildGeneratorFunction(with: .parameters(n: 0)) { _ in }
+            b.buildAsyncFunction(with: .parameters(n: 0)) { _ in
+                b.createNamedAsyncDisposableVariable("f6", f)
+            }
+            let instance = b.construct(f)
+            b.createNamedVariable("v9", declarationMode: .const, initialValue: instance)
+            b.createNamedVariable("a1", declarationMode: .let, initialValue: cls)
+            b.buildPlainFunction(with: .parameters(n: 0), named: "F4") { _ in }
+            b.buildGeneratorFunction(with: .parameters(n: 0), named: "f7") { _ in }
+            b.createNamedVariable("f0", declarationMode: .var, initialValue: gen)
+
+            let program = b.finalize()
+            let actual = fuzzer.lifter.lift(program)
+
+            let expected = """
+                function f0_(a1_) {
+                    using C3 = a1_;
+                }
+                class C3_ {
+                }
+                function F4_() {
+                    if (!new.target) { throw 'must be called with new'; }
+                }
+                function* f6_() {
+                }
+                async function f7_() {
+                    await using f6 = f0_;
+                }
+                const v9_ = new f0_();
+                const v9 = v9_;
+                let a1 = C3_;
+                function F4() {
+                }
+                function* f7() {
+                }
+                var f0 = f6_;
 
                 """
             #expect(actual == expected)

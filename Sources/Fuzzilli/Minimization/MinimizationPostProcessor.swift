@@ -86,40 +86,27 @@ struct MinimizationPostProcessor {
                     replacementInstruction = Instruction(
                         Construct(numArguments: args.count, isGuarded: op.isGuarded),
                         output: instr.output, inputs: [instr.input(0)] + args)
-                case .createArray(let op):
+                case .createArray:
                     // Add initial values, but only if there are none currently.
                     if instr.hasAnyVariadicInputs || !b.hasVisibleJsVariables { break }
 
-                    let elementType = op.elementGroupName.map {
-                        b.fuzzer.environment.type(ofGroupOrEnum: $0)
+                    let initialValues = (0..<Int.random(in: 1...5)).map { _ in
+                        b.randomJsVariable()
                     }
-                    let initialValues = [Variable](
-                        repeating: elementType.map { b.randomVariable(forUseAs: $0) }
-                            ?? b.randomJsVariable(),
-                        count: Int.random(in: 1...5))
                     replacementInstruction = Instruction(
-                        CreateArray(
-                            numInitialValues: initialValues.count,
-                            elementGroupName: op.elementGroupName), output: instr.output,
+                        CreateArray(numInitialValues: initialValues.count),
+                        output: instr.output,
                         inputs: initialValues)
-                case .createMap(let op):
+                case .createMap:
                     // Add initial values, but only if there are none currently.
                     if instr.hasAnyVariadicInputs || !b.hasVisibleJsVariables { break }
 
-                    var elementType = ILType.jsArray
-                    if let keyGroup = op.keyGroupName, let valueGroup = op.valueGroupName {
-                        let keyType = b.fuzzer.environment.type(ofGroupOrEnum: keyGroup)
-                        let valueType = b.fuzzer.environment.type(ofGroupOrEnum: valueGroup)
-                        elementType = ILType.createJsArrayType(ofElementType: keyType | valueType)
+                    // Prefer arrays, as map elements should be 2-element arrays.
+                    let initialValues = (0..<Int.random(in: 1...5)).map { _ in
+                        b.randomVariable(forUseAs: .jsArray)
                     }
-                    let initialValues = [Variable](
-                        repeating: b.randomVariable(forUseAs: elementType),
-                        count: Int.random(in: 1...5))
                     replacementInstruction = Instruction(
-                        CreateMap(
-                            numInitialValues: initialValues.count,
-                            keyGroupName: op.keyGroupName,
-                            valueGroupName: op.valueGroupName),
+                        CreateMap(numInitialValues: initialValues.count),
                         output: instr.output,
                         inputs: initialValues)
                 default:

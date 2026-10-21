@@ -1233,36 +1233,6 @@ struct JSTyperTests {
         }
     }
 
-    @Test func testParameterizedArrayCreation() {
-        let propFooType = ILType.float
-        let fooElement = ILType.object(ofGroup: "FooElement", withProperties: ["foo"])
-        let additionalObjectGroups: [ObjectGroup] = [
-            ObjectGroup(
-                name: "FooElement",
-                instanceType: fooElement,
-                properties: [
-                    "foo": propFooType
-                ],
-                methods: [:])
-        ]
-
-        let env = JavaScriptEnvironment(additionalObjectGroups: additionalObjectGroups)
-        let fuzzer = makeMockFuzzer(environment: env)
-        fuzzer.sync {
-            let b = fuzzer.makeBuilder()
-
-            let a1 = b.createArray(with: [], elementGroupName: "FooElement")
-            #expect(b.type(of: a1) == ILType.createJsArrayType(ofElementType: fooElement))
-
-            // For an unregistered group, resulting `jsArray` will have element type `.jsAnything`
-            let a2 = b.createArray(with: [], elementGroupName: "UnknownGroup")
-            #expect(b.type(of: a2) == ILType.createJsArrayType(ofElementType: .jsAnything))
-
-            let a3 = b.createArray(with: [])
-            #expect(b.type(of: a3) == ILType.jsArray)
-        }
-    }
-
     @Test func testMapCreation() {
         let env = JavaScriptEnvironment()
 
@@ -1328,12 +1298,15 @@ struct JSTyperTests {
             let a8 = b.createArray(with: [oFooAndBar, oBarAndBaz])
             #expect(
                 b.type(of: a8) == .createJsArrayType(ofElementType: .object(withMethods: ["bar"])))
+
+            // 9. Array of undefined
+            let a9 = b.createArray(with: [b.loadUndefined()])
+            #expect(b.type(of: a9) == .createJsArrayType(ofElementType: .undefined))
         }
     }
 
-    @Test func testParameterizedMapCreation() {
+    @Test func testMapCreationTyping() {
         let fooElement = ILType.object(ofGroup: "FooElement", withProperties: ["foo"])
-        let stringElement = ILType.object(ofGroup: "StringElement")
         let additionalObjectGroups: [ObjectGroup] = [
             ObjectGroup(
                 name: "FooElement",
@@ -1341,40 +1314,40 @@ struct JSTyperTests {
                 properties: [
                     "foo": .float
                 ],
-                methods: [:]),
-            ObjectGroup(
-                name: "StringElement",
-                instanceType: stringElement,
-                properties: [:],
-                methods: [:]),
+                methods: [:])
         ]
-
-        let env = JavaScriptEnvironment(additionalObjectGroups: additionalObjectGroups)
+        let builtins: [String: ILType] = ["PureFoo": fooElement]
+        let env = JavaScriptEnvironment(
+            additionalBuiltins: builtins, additionalObjectGroups: additionalObjectGroups)
         let fuzzer = makeMockFuzzer(environment: env)
         fuzzer.sync {
             let b = fuzzer.makeBuilder()
 
-            let keyGroups = ["StringElement", "UnknownGroup", nil]
-            let valueGroups = ["FooElement", "UnknownGroup", nil]
-            for (keyGroupName, valueGroupName) in zip(keyGroups, valueGroups) {
-                let m = b.createMap(
-                    withKeys: [], withValues: [], keyGroupName: keyGroupName,
-                    valueGroupName: valueGroupName)
+            let i = b.loadInt(42)
+            let s = b.loadString("foo")
+            let foo = b.createNamedVariable(forBuiltin: "PureFoo")
 
-                if keyGroupName == nil || valueGroupName == nil {
-                    // If either group name is nil, resulting `jsMap` will have both key and value types set to nil
-                    #expect(b.type(of: m) == ILType.createJsMapType())
-                    continue
-                }
+            // 1. Map with homogeneous keys and values
+            let m1 = b.createMap(withKeys: [i, i], withValues: [i, i])
+            #expect(b.type(of: m1) == .createJsMapType(ofKeyType: .integer, ofValueType: .integer))
 
-                // Unregistered group names get resolved to jsAnything
-                let keyElement = keyGroupName != "UnknownGroup" ? stringElement : .jsAnything
-                let valueElement = valueGroupName != "UnknownGroup" ? fooElement : .jsAnything
+            // 2. Map with string keys and object values
+            let m2 = b.createMap(withKeys: [s], withValues: [foo])
+            #expect(
+                b.type(of: m2) == .createJsMapType(ofKeyType: .jsString, ofValueType: fooElement))
 
-                #expect(
-                    b.type(of: m)
-                        == ILType.createJsMapType(ofKeyType: keyElement, ofValueType: valueElement))
-            }
+            // 3. Map with heterogeneous keys
+            let m3 = b.createMap(withKeys: [i, s], withValues: [foo, foo])
+            #expect(
+                b.type(of: m3)
+                    == .createJsMapType(ofKeyType: .integer | .jsString, ofValueType: fooElement))
+
+            // 4. Map with heterogeneous entries
+            let m4 = b.createMap(withKeys: [i, s], withValues: [foo, i])
+            #expect(
+                b.type(of: m4)
+                    == .createJsMapType(
+                        ofKeyType: .integer | .jsString, ofValueType: fooElement | .integer))
         }
     }
 
@@ -1838,6 +1811,44 @@ struct JSTyperTests {
             #expect(b.type(of: v1) == .integer)
             #expect(b.type(of: v2) == .jsAnything)
             #expect(b.type(of: v3) == .object())
+        }
+    }
+
+    @Test func testDestructAndReassignPropertyTargetTypeInference() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            let srcObj = b.createObject(with: ["a": b.loadInt(42)])
+            let srcArr = b.createArray(with: [b.loadString("hello")])
+            let targetObj = b.createObject(with: [:])
+
+            #expect(b.type(of: targetObj).properties.isEmpty)
+
+            // Object destructuring reassignment to a property target: ({ a: targetObj.foo } = srcObj)
+            let objPattern = DestructuringPattern.ObjectPattern(
+                properties: [
+                    DestructuringPattern.ObjectProperty(
+                        key: .string("a"),
+                        target: .property("foo"))
+                ],
+                hasRestElement: false)
+            b.destruct(srcObj, using: .object(objPattern), into: [targetObj])
+            #expect(b.type(of: targetObj).properties == ["foo"])
+
+            // Array destructuring reassignment to property targets: ([targetObj.bar, ...targetObj.baz] = srcArr)
+            let arrPattern = DestructuringPattern.ArrayPattern(
+                elements: [
+                    DestructuringPattern.ArrayElement(
+                        target: .property("bar"),
+                        hasDefaultValue: false)
+                ],
+                restTarget: .property("baz"))
+            b.destruct(srcArr, using: .array(arrPattern), into: [targetObj, targetObj])
+            #expect(b.type(of: targetObj).properties == ["foo", "bar", "baz"])
+
+            // Subsequent operations (e.g. rest destructuring) observe the newly added properties.
+            let outputs = b.destruct(targetObj, selecting: ["foo"], hasRestElement: true)
+            #expect(b.type(of: outputs[1]) == .object(withProperties: ["bar", "baz"]))
         }
     }
 
@@ -2345,8 +2356,9 @@ struct JSTyperTests {
             #expect(fun3 == [[.jsAnything] => .jsArray])
             #expect(fun4 == [[] => .jsAnything])
             #expect(fun5 == [[] => .jsAnything])
-            // Here the typer should be able to see the full JS signature.
-            #expect(reexportedFunction == [[] => .object(ofGroup: "_fuzz_Object0")])
+            // The re-exported function converts its arguments and its result according to the
+            // signature of the import, like a Wasm function with that signature.
+            #expect(reexportedFunction == [[] => .jsAnything])
 
             let glob0 = b.getProperty("wg0", of: exports)
             #expect(
@@ -2380,6 +2392,151 @@ struct JSTyperTests {
     @Test func testDynamicObjectGroupTypingOfWasmModules() {
         dynamicObjectGroupTypingOfWasmModulesTestCase(isShared: false)
         dynamicObjectGroupTypingOfWasmModulesTestCase(isShared: true)
+    }
+
+    @Test func testWasmTableInitDoesNotExportElementSegment() {
+        let fuzzer = makeMockFuzzer(environment: JavaScriptEnvironment())
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let module = b.buildWasmModule { wasmModule in
+                let function = wasmModule.addWasmFunction(with: [] => []) { _, _, _ in [] }
+                let table = wasmModule.addTable(
+                    elementType: .wasmFuncRef(), minSize: 10, isTable64: false)
+                let segment = wasmModule.addElementSegment(elements: [function])
+                wasmModule.addWasmFunction(with: [] => []) { f, _, _ in
+                    let zero = f.consti32(0)
+                    f.wasmTableInit(
+                        elementSegment: segment, table: table, tableOffset: zero,
+                        elementSegmentOffset: zero, elementCount: zero)
+                    return []
+                }
+                wasmModule.addTable(elementType: .wasmExternRef(), minSize: 5, isTable64: false)
+            }
+
+            // The element segment is not a table, so it must not use up a table export name.
+            let exports = module.loadExports()
+            #expect(b.type(of: exports).properties == ["wt0", "wt1"])
+            #expect(
+                b.type(ofProperty: "wt0", on: exports).wasmTableType?.elementType == .wasmFuncRef())
+            #expect(
+                b.type(ofProperty: "wt1", on: exports).wasmTableType?.elementType
+                    == .wasmExternRef())
+        }
+    }
+
+    @Test func testWasmModuleReexportsImportedTablesAndMemoriesInOrderOfUse() {
+        let fuzzer = makeMockFuzzer(environment: JavaScriptEnvironment())
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            // The imported tables and memories can be told apart by their size.
+            let tables = (1...6).map {
+                b.createWasmTable(
+                    elementType: .wasmFuncRef(), limits: Limits(min: $0), isTable64: false)
+            }
+            let memories = (1...7).map { b.createWasmMemory(minPages: $0) }
+
+            // Use them in reverse order, through operations that take them at various input positions.
+            let module = b.buildWasmModule { wasmModule in
+                let function = wasmModule.addWasmFunction(with: [] => []) { _, _, _ in [] }
+                let elementSegment = wasmModule.addElementSegment(elements: [function])
+                let dataSegment = wasmModule.addDataSegment(segment: [1, 2, 3])
+                let signature = wasmModule.wasmDefineAdHocSignatureType(signature: [] => [])
+                wasmModule.addWasmFunction(with: [] => []) { f, _, _ in
+                    let zero = f.consti32(0)
+                    f.wasmCallIndirect(
+                        signatureDef: signature, table: tables[5], functionArgs: [],
+                        tableIndex: zero)
+                    f.wasmTableInit(
+                        elementSegment: elementSegment, table: tables[4], tableOffset: zero,
+                        elementSegmentOffset: zero, elementCount: zero)
+                    f.wasmTableCopy(
+                        dstTable: tables[3], srcTable: tables[2], dstOffset: zero,
+                        srcOffset: zero, count: zero)
+                    f.wasmTableSize(table: tables[1])
+                    f.wasmMemoryCopy(
+                        dstMemory: memories[6], srcMemory: memories[5], dstOffset: zero,
+                        srcOffset: zero, size: zero)
+                    f.wasmMemoryFill(
+                        memory: memories[4], offset: zero, byteToSet: zero,
+                        byteCount: zero)
+                    f.wasmMemoryInit(
+                        dataSegment: dataSegment, memory: memories[3], memoryOffset: zero,
+                        dataSegmentOffset: zero, byteCount: zero)
+                    let simd = f.wasmSimdLoad(
+                        kind: .LoadS128, memory: memories[2], dynamicOffset: zero,
+                        staticOffset: 0)
+                    f.wasmSimdStoreLane(
+                        kind: .Store8, memory: memories[1], dynamicOffset: zero, staticOffset: 0,
+                        from: simd, lane: 0)
+                    f.wasmMemorySize(memory: memories[0])
+                    return []
+                }
+                wasmModule.addWasmFunction(with: [] => []) { f, _, _ in
+                    f.wasmReturnCallIndirect(
+                        signatureDef: signature, table: tables[0], functionArgs: [],
+                        tableIndex: f.consti32(0))
+                    return []
+                }
+            }
+
+            // The module re-exports its imports in the order of their first use.
+            let exports = module.loadExports()
+            let tableSizes = (0..<6).map {
+                b.type(ofProperty: "iwt\($0)", on: exports).wasmTableType?.limits.min
+            }
+            #expect(tableSizes == [6, 5, 4, 3, 2, 1])
+            let memorySizes = (0..<7).map {
+                b.type(ofProperty: "iwm\($0)", on: exports).wasmMemoryType?.limits.min
+            }
+            #expect(memorySizes == [7, 6, 5, 4, 3, 2, 1])
+            // In particular, the element and data segments are not exported.
+            #expect(b.type(of: exports).properties.count == tables.count + memories.count)
+        }
+    }
+
+    @Test func testWasmModuleReexportsJSFunctionOncePerImportSignature() {
+        let fuzzer = makeMockFuzzer(environment: JavaScriptEnvironment())
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let f = b.buildPlainFunction(with: .parameters(n: 1)) { args in b.doReturn(args[0]) }
+            let g = b.buildPlainFunction(with: .parameters(n: 0)) { _ in }
+
+            let module = b.buildWasmModule { wasmModule in
+                // The module imports a JS function once per signature with which it calls it, ...
+                wasmModule.addWasmFunction(with: [] => []) { function, _, _ in
+                    function.wasmJsCall(
+                        function: f, withArgs: [function.consti32(1)],
+                        withWasmSignature: [.wasmi32] => [])
+                    function.wasmJsCall(
+                        function: f, withArgs: [function.consti64(2)],
+                        withWasmSignature: [.wasmi64] => [.wasmi64])
+                    function.wasmJsCall(
+                        function: f, withArgs: [function.consti32(3)],
+                        withWasmSignature: [.wasmi32] => [])
+                    function.wasmJsCall(function: g, withArgs: [], withWasmSignature: [] => [])
+                    return []
+                }
+                // ... and separately for the signature definition with which it puts it into a
+                // table, even though the signature equals the one of the WasmJsCall above.
+                let signature = wasmModule.wasmDefineAdHocSignatureType(signature: [] => [])
+                wasmModule.addTable(
+                    elementType: .wasmFuncRef(), minSize: 2,
+                    definedSignatures: [g, signature, g, signature], isTable64: false)
+            }
+
+            let exports = module.loadExports()
+            #expect(b.type(of: exports).properties == ["wt0"])
+            #expect(b.type(of: exports).methods == ["w0", "iw0", "iw1", "iw2", "iw3"])
+            // The re-exported functions convert their arguments and results according to the
+            // signature of the import.
+            #expect(b.methodSignatures(of: "iw0", on: exports) == [[.integer] => .undefined])
+            #expect(b.methodSignatures(of: "iw1", on: exports) == [[.bigint] => .bigint])
+            #expect(b.methodSignatures(of: "iw2", on: exports) == [[] => .undefined])
+            #expect(b.methodSignatures(of: "iw3", on: exports) == [[] => .undefined])
+        }
     }
 
     @Test func testBuiltinPrototypes() {
