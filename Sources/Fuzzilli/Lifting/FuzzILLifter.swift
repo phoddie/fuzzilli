@@ -923,6 +923,14 @@ public class FuzzILLifter: Lifter {
             w.decreaseIndentionLevel()
             w.emit("EndCodeString")
 
+        case .beginRealmCodeString:
+            w.emit("\(output()) <- BeginRealmCodeString")
+            w.increaseIndentionLevel()
+
+        case .endRealmCodeString:
+            w.decreaseIndentionLevel()
+            w.emit("EndRealmCodeString")
+
         case .beginBlockStatement:
             w.emit("BeginBlockStatement  -> \(innerOutput())")
             w.increaseIndentionLevel()
@@ -1656,6 +1664,8 @@ public class FuzzILLifter: Lifter {
 
         case .constSimd128(let op):
             w.emit("\(output()) <- ConstSimd128 \(op.value)")
+        case .wasmSimdShuffle(let op):
+            w.emit("\(output()) <- WasmSimdShuffle \(input(0)) \(input(1)) \(op.value)")
 
         case .wasmSimd128IntegerUnOp(let op):
             w.emit("\(output()) <- WasmSimd128IntegerUnOp \(op.shape) \(op.unOpKind) \(input(0))")
@@ -1695,7 +1705,9 @@ public class FuzzILLifter: Lifter {
             w.emit("\(output()) <- WasmSimdExtractLane \(op.kind) \(input(0)) lane \(op.lane)")
 
         case .wasmSimdReplaceLane(let op):
-            w.emit("\(output()) <- WasmSimdReplaceLane \(op.kind) \(input(0)) lane \(op.lane)")
+            w.emit(
+                "\(output()) <- WasmSimdReplaceLane \(op.kind) \(input(0)) \(input(1)) lane \(op.lane)"
+            )
 
         case .wasmSimdStoreLane(let op):
             w.emit(
@@ -1711,6 +1723,9 @@ public class FuzzILLifter: Lifter {
             w.emit(
                 "\(output()) <- WasmSimdLoad \(op.kind) \(input(0)), \(input(1)) + \(op.staticOffset)"
             )
+
+        case .wasmArrayNew(_):
+            w.emit("\(output()) <- WasmArrayNew [\(input(0)), \(input(1)), \(input(2))]")
 
         case .wasmArrayNewFixed(_):
             let inputs = instr.inputs.map(lift).joined(separator: ", ")
@@ -1739,6 +1754,14 @@ public class FuzzILLifter: Lifter {
         case .wasmArraySet(_):
             let inputs = instr.inputs.map(lift).joined(separator: ", ")
             w.emit("WasmArraySet [\(inputs)]")
+
+        case .wasmArrayInitData(_):
+            let inputs = instr.inputs.map(lift).joined(separator: ", ")
+            w.emit("WasmArrayInitData [\(inputs)]")
+
+        case .wasmArrayInitElem(_):
+            let inputs = instr.inputs.map(lift).joined(separator: ", ")
+            w.emit("WasmArrayInitElem [\(inputs)]")
 
         case .wasmStructNew(_):
             let inputs = instr.inputs.map(lift).joined(separator: ", ")
@@ -1900,6 +1923,9 @@ public class FuzzILLifter: Lifter {
             w.emit("\(output()) <- WasmJSStringCompare \(input(0)), \(input(1))")
         case .wasmStringConstant(let op):
             w.emit("\(output()) <- WasmStringConstant '\(op.value)'")
+        case .wasmJSPrototypesConfigureAll(_):
+            w.emit(
+                "WasmJSPrototypesConfigureAll \(input(0)), \(input(1)), \(input(2)), \(input(3))")
         }
 
     }

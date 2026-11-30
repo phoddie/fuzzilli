@@ -409,6 +409,13 @@ message Instruction {
         WasmTableFill wasmTableFill = 383;
         WasmArrayNewData wasmArrayNewData = 384;
         WasmArrayNewElem wasmArrayNewElem = 385;
+        WasmArrayInitData wasmArrayInitData = 386;
+        WasmArrayInitElem wasmArrayInitElem = 387;
+        WasmArrayNew wasmArrayNew = 388;
+        WasmSimdShuffle wasmSimdShuffle = 389;
+        BeginRealmCodeString beginRealmCodeString = 390;
+        EndRealmCodeString endRealmCodeString = 391;
+        WasmJSPrototypesConfigureAll wasmJSPrototypesConfigureAll = 392;
     }
 }
 

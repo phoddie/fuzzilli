@@ -29,7 +29,7 @@ struct InstructionSimplifier: Reducer {
         for group in helper.code.findAllBlockGroups() {
             guard let begin = helper.code[group.head].op as? BeginAnyFunction else { continue }
             assert(helper.code[group.tail].op is EndAnyFunction)
-            if begin is BeginPlainFunction { continue }
+            if begin is BeginPlainFunction || begin is BeginWorkerFunction { continue }
 
             let functionName = (begin as? BeginAnyNamedFunction)?.functionName ?? nil
             let newBegin = Instruction(
@@ -74,7 +74,6 @@ struct InstructionSimplifier: Reducer {
     func simplifySingleInstructions(with helper: MinimizationHelper) {
         // Miscellaneous simplifications. This will:
         //   - convert SomeOpWithSpread into SomeOp since spread operations are less "mutation friendly" (somewhat low value, high chance of producing invalid code)
-        //   - convert Constructs into Calls
         //   - convert strict functions into non-strict functions
         // Since we only change operations in a forward fashion and never change instructions "in front of us" this iterator should stay valid.
         for instr in helper.code {
@@ -102,11 +101,6 @@ struct InstructionSimplifier: Reducer {
                     methodName: op.methodName, numArguments: op.numArguments,
                     isGuarded: op.isGuarded, isReceiverOptional: op.isReceiverOptional,
                     isCallOptional: op.isCallOptional)
-
-            case .construct(let op):
-                // Prefer simple function calls over constructor calls if there's no difference
-                newOp = CallFunction(
-                    numArguments: op.numArguments, isGuarded: op.isGuarded, isCallOptional: false)
 
             default:
                 break
@@ -374,6 +368,15 @@ struct InstructionSimplifier: Reducer {
     }
 
     func simplifyWasmInstructions(with helper: MinimizationHelper) {
+        // Maps struct types to their descriptor (if any). The described struct type is the input
+        // following the descriptor's optional supertype.
+        var descriptors = VariableMap<Instruction>()
+        for instr in helper.code {
+            if let op = instr.op as? WasmDefineStructType, op.hasDescribes {
+                descriptors[instr.input(op.hasSuperType ? 1 : 0)] = instr
+            }
+        }
+
         for instr in helper.code {
             switch instr.op.opcode {
             case .wasmDefineArrayType(let op):
@@ -387,14 +390,29 @@ struct InstructionSimplifier: Reducer {
                         with: Instruction(newOp, inouts: Array(newInouts)))
                 }
             case .wasmDefineStructType(let op):
-                if op.hasSuperType {
+                // Try to drop the supertype of the struct type.
+                // With custom descriptors, a struct type S and its descriptor D need matching
+                // supertypes (S <: S' requires D <: D' where D' describes S', and vice versa), so we
+                // have to drop both supertypes together.
+                // Descriptors are handled together with the struct type they describe.
+                if op.hasDescribes { break }
+                var replacements = [(Int, Instruction)]()
+                var structTypes = [instr]
+                if let descriptor = descriptors[instr.output] {
+                    structTypes.append(descriptor)
+                }
+                for structType in structTypes {
+                    let structOp = structType.op as! WasmDefineStructType
+                    guard structOp.hasSuperType else { continue }
                     let newOp = WasmDefineStructType(
-                        fields: op.fields, hasSuperType: false, isFinal: op.isFinal,
-                        hasDescribes: op.hasDescribes)
-                    let newInouts = instr.inputs.dropFirst() + instr.outputs
-                    helper.tryReplacing(
-                        instructionAt: instr.index,
-                        with: Instruction(newOp, inouts: Array(newInouts)))
+                        fields: structOp.fields, hasSuperType: false, isFinal: structOp.isFinal,
+                        hasDescribes: structOp.hasDescribes)
+                    let newInouts = structType.inputs.dropFirst() + structType.outputs
+                    replacements.append(
+                        (structType.index, Instruction(newOp, inouts: Array(newInouts))))
+                }
+                if !replacements.isEmpty {
+                    helper.tryReplacements(replacements)
                 }
             case .wasmDefineSignatureType(let op):
                 if op.hasSuperType {

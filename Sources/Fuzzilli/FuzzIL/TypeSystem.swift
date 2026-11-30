@@ -2340,10 +2340,12 @@ public class WasmReferenceType: WasmTypeExtension {
         func topType() -> ILType {
             switch self {
             case .Abstract(let info):
-                return .wasmRef(info.heapType.getTop())
+                return .wasmRef(info.heapType.getTop(), shared: info.shared)
             case .Index(let idx, _):
                 let desc = idx.get()!
-                return .wasmRef(desc.abstractHeapSupertype!.heapType.getTop())
+                return .wasmRef(
+                    desc.abstractHeapSupertype!.heapType.getTop(),
+                    shared: desc.abstractHeapSupertype!.shared)
             }
         }
 
@@ -3049,15 +3051,32 @@ class WasmSignatureTypeDescription: WasmTypeDescription {
 }
 
 class WasmArrayTypeDescription: WasmTypeDescription {
+    /// Element types of canonical singleton final mutable arrays required by compile-time
+    /// builtins (`wasm:js-string` and `wasm:js-prototypes`).
+    static let canonicalBuiltinElementTypes: [ILType] = [
+        .wasmPackedI16,
+        .wasmExternRef(),
+        .wasmFuncRef(),
+        .wasmPackedI8,
+    ]
+
     var elementType: ILType
     let mutability: Bool
-    // The two "wasm:js-string" builtins `intoCharCodeArray()` and `fromCharCodeArray()` require
-    // a specifically typed array as a parameter. This array type must live in its own type group.
-    // We set the isCanonicalWasmPackedI16Array flag on type group finalization if the type group
-    // meets those specific constraints. We also have a code generator that generates this type group.
-    // Having the isCanonicalWasmPackedI16Array property on the type description allows the code
-    // generators of the two builtins to specify it as an input requirement.
-    var isCanonicalWasmPackedI16Array: Bool = false
+    // Several compile-time builtins (e.g. "wasm:js-string" and "wasm:js-prototypes") require
+    // mutable final array types in their own singleton rec group with no supertype.
+    // We set `isSingletonGroup` on type group finalization when the type group contains only
+    // this type.
+    var isSingletonGroup: Bool = false
+
+    var isCanonicalBuiltinArrayCandidate: Bool {
+        return mutability && isFinal && concreteHeapSupertype == nil
+            && Self.canonicalBuiltinElementTypes.contains(elementType)
+    }
+
+    func isCanonicalMutableArray(of expectedElementType: ILType) -> Bool {
+        return isSingletonGroup && mutability && isFinal && concreteHeapSupertype == nil
+            && elementType == expectedElementType
+    }
 
     init(
         elementType: ILType, mutability: Bool, typeGroupIndex: Int,

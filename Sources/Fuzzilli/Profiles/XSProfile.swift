@@ -475,7 +475,7 @@ let jsTextEncoderEncodeIntoResults = ObjectGroup(
 )
 
 let xsProfile = Profile(
-    processArgs: { randomize in
+    processArgs: { _ in
         ["-f"]
     },
 

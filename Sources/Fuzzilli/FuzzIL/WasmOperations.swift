@@ -21,6 +21,10 @@ struct WasmConstants {
     // This constant limits the amount of *declared* memory. At runtime, memory can grow up to only a limit based on the architecture type.
     static let specMaxWasmMem32Pages: Int = 65536  // 4GB
     static let specMaxWasmMem64Pages: Int = 262144  // 16GB
+
+    static func specMaxWasmMemPages(isMemory64: Bool) -> Int {
+        return isMemory64 ? specMaxWasmMem64Pages : specMaxWasmMem32Pages
+    }
 }
 
 // Base class for all wasm operations.
@@ -609,6 +613,16 @@ final class WasmStringConstant: WasmOperation {
     }
 }
 
+final class WasmJSPrototypesConfigureAll: WasmOperation {
+    override var opcode: Opcode { .wasmJSPrototypesConfigureAll(self) }
+
+    init() {
+        // The inputs are: prototypes array, functions array, configuration data array, and
+        // the constructors object.
+        super.init(numInputs: 4, numOutputs: 0, requiredContext: [.wasmFunction])
+    }
+}
+
 final class WasmTruncatef32Toi32: WasmOperation {
     override var opcode: Opcode { .wasmTruncatef32Toi32(self) }
 
@@ -931,15 +945,27 @@ public enum WasmGlobal {
 
     // Returns a JS string representing the initial value.
     func valueToString() -> String {
+        func floatToString<T: BinaryFloatingPoint & LosslessStringConvertible>(_ val: T) -> String {
+            if val.isNaN {
+                return "NaN"
+            } else if val.isEqual(to: -T.infinity) {
+                return "-Infinity"
+            } else if val.isEqual(to: T.infinity) {
+                return "Infinity"
+            } else {
+                return String(val)
+            }
+        }
+
         switch self {
         case .wasmi64(let val):
             return "\(val)n"
         case .wasmi32(let val):
             return "\(val)"
         case .wasmf32(let val):
-            return "\(val)"
+            return floatToString(val)
         case .wasmf64(let val):
-            return "\(val)"
+            return floatToString(val)
         case .externref:
             return ""
         case .exnref,
@@ -1269,9 +1295,9 @@ final class WasmMemoryLoad: WasmOperation {
     override var opcode: Opcode { .wasmMemoryLoad(self) }
 
     let loadType: WasmMemoryLoadType
-    let staticOffset: Int64
+    let staticOffset: UInt64
 
-    init(loadType: WasmMemoryLoadType, staticOffset: Int64) {
+    init(loadType: WasmMemoryLoadType, staticOffset: UInt64) {
         self.loadType = loadType
         self.staticOffset = staticOffset
         super.init(
@@ -1317,9 +1343,9 @@ final class WasmMemoryStore: WasmOperation {
     override var opcode: Opcode { .wasmMemoryStore(self) }
 
     let storeType: WasmMemoryStoreType
-    let staticOffset: Int64
+    let staticOffset: UInt64
 
-    init(storeType: WasmMemoryStoreType, staticOffset: Int64) {
+    init(storeType: WasmMemoryStoreType, staticOffset: UInt64) {
         self.storeType = storeType
         self.staticOffset = staticOffset
         super.init(numInputs: 3, attributes: [.isMutable], requiredContext: [.wasmFunction])
@@ -2032,6 +2058,9 @@ public enum WasmSimd128IntegerUnOpKind: Int, CaseIterable {
     case extadd_pairwise_i8x16_u = 1
     case extadd_pairwise_i16x8_s = -30
     case extadd_pairwise_i16x8_u = -29
+    // Shape-agnostic v128.* operations are pinned to .i8x16 (base 0x5C).
+    case not = -15  // 0x4D (v128.not)
+    case any_true = -9  // 0x53 (v128.any_true)
     case abs = 4
     case neg = 5
     case popcnt = 6
@@ -2041,6 +2070,11 @@ public enum WasmSimd128IntegerUnOpKind: Int, CaseIterable {
     case extend_high_s = 12
     case extend_low_u = 13
     case extend_high_u = 14
+
+    case trunc_sat_f32x4_s = 92
+    case trunc_sat_f32x4_u = 93
+    case trunc_sat_f64x2_s_zero = 96
+    case trunc_sat_f64x2_u_zero = 97
 
     case relaxed_trunc_f32x4_s = 101
     case relaxed_trunc_f32x4_u = 102
@@ -2054,6 +2088,8 @@ public enum WasmSimd128IntegerUnOpKind: Int, CaseIterable {
         case .extadd_pairwise_i8x16_u: return shape == .i16x8
         case .extadd_pairwise_i16x8_s: return shape == .i32x4
         case .extadd_pairwise_i16x8_u: return shape == .i32x4
+        case .not: return shape == .i8x16
+        case .any_true: return shape == .i8x16
         case .abs: return true
         case .neg: return true
         case .popcnt: return shape == .i8x16
@@ -2064,6 +2100,11 @@ public enum WasmSimd128IntegerUnOpKind: Int, CaseIterable {
         case .extend_low_u: return shape != .i8x16
         case .extend_high_u: return shape != .i8x16
 
+        case .trunc_sat_f32x4_s: return shape == .i32x4
+        case .trunc_sat_f32x4_u: return shape == .i32x4
+        case .trunc_sat_f64x2_s_zero: return shape == .i32x4
+        case .trunc_sat_f64x2_u_zero: return shape == .i32x4
+
         case .relaxed_trunc_f32x4_s: return shape == .i32x4
         case .relaxed_trunc_f32x4_u: return shape == .i32x4
         case .relaxed_trunc_f64x2_s_zero: return shape == .i32x4
@@ -2073,7 +2114,7 @@ public enum WasmSimd128IntegerUnOpKind: Int, CaseIterable {
 
     func outputType() -> ILType {
         switch self {
-        case .all_true, .bitmask:
+        case .any_true, .all_true, .bitmask:
             // Tests and bitmasks produce a boolean i32 result.
             return .wasmi32
         default:
@@ -2102,6 +2143,12 @@ public enum WasmSimd128IntegerBinOpKind: Int, CaseIterable {
     // i16x8: 0x7C + offset
     // i32x4: 0x9C + offset
     // i64x2: 0xBC + offset
+    case swizzle = -78  // 0x0E (i8x16.swizzle)
+    // Shape-agnostic v128.* operations are pinned to .i8x16 (base 0x5C).
+    case and = -14  // 0x4E (v128.and)
+    case andnot = -13  // 0x4F (v128.andnot)
+    case or = -12  // 0x50 (v128.or)
+    case xor = -11  // 0x51 (v128.xor)
     case q15mulr_sat_s = 6
     case narrow_s = 9
     case narrow_u = 10
@@ -2145,6 +2192,7 @@ public enum WasmSimd128IntegerBinOpKind: Int, CaseIterable {
     func isValidForShape(shape: WasmSimd128Shape) -> Bool {
         if shape.isFloat() { return false }
         switch self {
+        case .swizzle, .and, .andnot, .or, .xor: return shape == .i8x16
         case .q15mulr_sat_s: return shape == .i16x8
         case .narrow_s: return shape == .i8x16 || shape == .i16x8
         case .narrow_u: return shape == .i8x16 || shape == .i16x8
@@ -2196,12 +2244,15 @@ public enum WasmSimd128IntegerTernaryOpKind: Int, CaseIterable {
     // i32x4: 0x102 + offset
     // i64x2: 0x103 + offset
 
+    // Shape-agnostic v128.bitselect is pinned to .i8x16 (base 0x100).
+    case bitselect = -174  // 0x52 (v128.bitselect)
     case relaxed_laneselect = 9
     case relaxed_dot_i8x16_i7x16_add_s = 17
 
     func isValidForShape(shape: WasmSimd128Shape) -> Bool {
         if shape.isFloat() { return false }
         switch self {
+        case .bitselect: return shape == .i8x16
         case .relaxed_laneselect: return true
         case .relaxed_dot_i8x16_i7x16_add_s: return shape == .i32x4
         }
@@ -2230,9 +2281,23 @@ public enum WasmSimd128FloatUnOpKind: Int, CaseIterable {
     case abs
     case neg
     case sqrt
+    case demote_f64x2_zero
+    case convert_i32x4_s
+    case convert_i32x4_u
+    case promote_low_f32x4
+    case convert_low_i32x4_s
+    case convert_low_i32x4_u
 
     func isValidForShape(shape: WasmSimd128Shape) -> Bool {
-        return shape.isFloat()
+        if !shape.isFloat() { return false }
+        switch self {
+        case .ceil, .floor, .trunc, .nearest, .abs, .neg, .sqrt:
+            return true
+        case .demote_f64x2_zero, .convert_i32x4_s, .convert_i32x4_u:
+            return shape == .f32x4
+        case .promote_low_f32x4, .convert_low_i32x4_s, .convert_low_i32x4_u:
+            return shape == .f64x2
+        }
     }
 }
 
@@ -2479,10 +2544,10 @@ final class WasmSimdStoreLane: WasmOperation {
 
     override var opcode: Opcode { .wasmSimdStoreLane(self) }
     let kind: Kind
-    let staticOffset: Int64
+    let staticOffset: UInt64
     let lane: Int
 
-    init(kind: Kind, staticOffset: Int64, lane: Int) {
+    init(kind: Kind, staticOffset: UInt64, lane: Int) {
         self.kind = kind
         self.staticOffset = staticOffset
         self.lane = lane
@@ -2513,10 +2578,10 @@ final class WasmSimdLoadLane: WasmOperation {
 
     override var opcode: Opcode { .wasmSimdLoadLane(self) }
     let kind: Kind
-    let staticOffset: Int64
+    let staticOffset: UInt64
     let lane: Int
 
-    init(kind: Kind, staticOffset: Int64, lane: Int) {
+    init(kind: Kind, staticOffset: UInt64, lane: Int) {
         self.kind = kind
         self.staticOffset = staticOffset
         self.lane = lane
@@ -2545,13 +2610,43 @@ final class WasmSimdLoad: WasmOperation {
     override var opcode: Opcode { .wasmSimdLoad(self) }
 
     let kind: Kind
-    let staticOffset: Int64
+    let staticOffset: UInt64
 
-    init(kind: Kind, staticOffset: Int64) {
+    init(kind: Kind, staticOffset: UInt64) {
         self.kind = kind
         self.staticOffset = staticOffset
         super.init(
             numInputs: 2, numOutputs: 1, attributes: [.isMutable], requiredContext: [.wasmFunction])
+    }
+}
+
+final class WasmSimdShuffle: WasmOperation {
+    override var opcode: Opcode { .wasmSimdShuffle(self) }
+    let value: [UInt8]
+
+    init(value: [UInt8]) {
+        assert(value.count == 16 && value.allSatisfy { $0 < 32 })
+        self.value = value
+        super.init(
+            numInputs: 2, numOutputs: 1, attributes: [.isMutable], requiredContext: [.wasmFunction])
+    }
+
+    static func randomLaneMask() -> [UInt8] {
+        let laneBytes = chooseUniform(from: [1, 2, 4, 8])
+        let maxLane = (probability(0.25) ? 16 : 32) / laneBytes
+        return (0..<(16 / laneBytes)).flatMap { _ in
+            let base = UInt8(Int.random(in: 0..<maxLane) * laneBytes)
+            return (0..<UInt8(laneBytes)).map { base + $0 }
+        }
+    }
+}
+
+final class WasmArrayNew: WasmOperation {
+    override var opcode: Opcode { .wasmArrayNew(self) }
+
+    init() {
+        // The inputs are the array type, the initial element value, and the array size.
+        super.init(numInputs: 3, numOutputs: 1, requiredContext: [.wasmFunction])
     }
 }
 
@@ -2619,6 +2714,24 @@ final class WasmArraySet: WasmOperation {
 
     init() {
         super.init(numInputs: 3, numOutputs: 0, requiredContext: [.wasmFunction])
+    }
+}
+
+final class WasmArrayInitData: WasmOperation {
+    override var opcode: Opcode { .wasmArrayInitData(self) }
+
+    init() {
+        // The inputs are the array reference, the array index, the data segment, the data segment offset, and the size.
+        super.init(numInputs: 5, numOutputs: 0, requiredContext: [.wasmFunction])
+    }
+}
+
+final class WasmArrayInitElem: WasmOperation {
+    override var opcode: Opcode { .wasmArrayInitElem(self) }
+
+    init() {
+        // The inputs are the array reference, the array index, the element segment, the element segment offset, and the size.
+        super.init(numInputs: 5, numOutputs: 0, requiredContext: [.wasmFunction])
     }
 }
 
@@ -2816,12 +2929,12 @@ final class WasmAtomicLoad: WasmOperation {
     /// The type of the loaded value.
     let loadType: WasmAtomicLoadType
     /// The static offset from the base address.
-    let offset: Int64
+    let offset: UInt64
     /// The memory ordering of the load.
     let ordering: WasmMemoryOrdering
 
     init(
-        loadType: WasmAtomicLoadType, offset: Int64,
+        loadType: WasmAtomicLoadType, offset: UInt64,
         ordering: WasmMemoryOrdering = .sequentiallyConsistent
     ) {
         self.loadType = loadType
@@ -2840,12 +2953,12 @@ final class WasmAtomicStore: WasmOperation {
     /// The type of the stored value.
     let storeType: WasmAtomicStoreType
     /// The static offset from the base address.
-    let offset: Int64
+    let offset: UInt64
     /// The memory ordering of the store.
     let ordering: WasmMemoryOrdering
 
     init(
-        storeType: WasmAtomicStoreType, offset: Int64,
+        storeType: WasmAtomicStoreType, offset: UInt64,
         ordering: WasmMemoryOrdering = .sequentiallyConsistent
     ) {
         self.storeType = storeType
@@ -2860,11 +2973,12 @@ final class WasmAtomicRMW: WasmOperation {
     override var opcode: Opcode { .wasmAtomicRMW(self) }
 
     let op: WasmAtomicRMWType
-    let offset: Int64
+    let offset: UInt64
     let ordering: WasmMemoryOrdering
 
     init(
-        op: WasmAtomicRMWType, offset: Int64, ordering: WasmMemoryOrdering = .sequentiallyConsistent
+        op: WasmAtomicRMWType, offset: UInt64,
+        ordering: WasmMemoryOrdering = .sequentiallyConsistent
     ) {
         self.op = op
         self.offset = offset
@@ -2910,11 +3024,11 @@ final class WasmAtomicCmpxchg: WasmOperation {
     override var opcode: Opcode { .wasmAtomicCmpxchg(self) }
 
     let op: WasmAtomicCmpxchgType
-    let offset: Int64
+    let offset: UInt64
     let ordering: WasmMemoryOrdering
 
     init(
-        op: WasmAtomicCmpxchgType, offset: Int64,
+        op: WasmAtomicCmpxchgType, offset: UInt64,
         ordering: WasmMemoryOrdering = .sequentiallyConsistent
     ) {
         self.op = op

@@ -125,6 +125,60 @@ struct JSTyperTests {
         }
     }
 
+    @Test func testIteratorResultObjects() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let done = b.loadBool(false)
+            let value = b.loadInt(42)
+
+            // Self-built object literals with "done" and "value" aren't iterator result objects,
+            // since they get their own object group.
+            let result = b.buildObjectLiteral { obj in
+                obj.addProperty("done", as: done)
+                obj.addProperty("value", as: value)
+            }
+            #expect(!b.type(of: result).Is(.jsIteratorResult))
+
+            // Builtin iterators aren't iterator result objects.
+            let array = b.createArray(with: [value])
+            let iterator = b.callMethod("keys", on: array)
+            #expect(b.type(of: iterator).Is(.jsIterator))
+            #expect(!b.type(of: iterator).Is(.jsIteratorResult))
+
+            // next() on builtin iterators returns iterator result objects.
+            let next = b.callMethod("next", on: iterator)
+            #expect(b.type(of: next).Is(.jsIteratorResult))
+            #expect(b.type(ofProperty: "done", on: next) == .boolean)
+
+            // next() on generators returns iterator result objects.
+            let generatorFunction = b.buildGeneratorFunction(with: .parameters(n: 0)) { _ in
+                b.yield(value)
+            }
+            let generator = b.callFunction(generatorFunction)
+            #expect(b.type(of: generator).Is(.jsGenerator))
+            let generatorNext = b.callMethod("next", on: generator)
+            #expect(b.type(of: generatorNext).Is(.jsIteratorResult))
+            #expect(b.type(ofProperty: "done", on: generatorNext) == .boolean)
+
+            // next() on async generators returns promises resolving to iterator result objects.
+            let asyncGeneratorFunction = b.buildAsyncGeneratorFunction(with: .parameters(n: 0)) {
+                _ in
+                b.yield(value)
+            }
+            b.buildAsyncFunction(with: .parameters(n: 0)) { _ in
+                let asyncGenerator = b.callFunction(asyncGeneratorFunction)
+                #expect(b.type(of: asyncGenerator).Is(.jsAsyncGenerator))
+                let promise = b.callMethod("next", on: asyncGenerator)
+                #expect(b.type(of: promise).Is(.jsPromise(resolvingTo: .jsIteratorResult)))
+                let asyncGeneratorNext = b.await(promise)
+                #expect(b.type(of: asyncGeneratorNext).Is(.jsIteratorResult))
+                #expect(b.type(ofProperty: "done", on: asyncGeneratorNext) == .boolean)
+            }
+        }
+    }
+
     @Test func testObjectTypeInference() {
         let fuzzer = makeMockFuzzer()
         fuzzer.sync {
@@ -2340,7 +2394,7 @@ struct JSTyperTests {
                     == .object(
                         ofGroup: "_fuzz_WasmExports1",
                         withProperties: ["wg0", "iwg0", "wm0", "iwm0", "wex0", "iwex0"],
-                        withMethods: ["w0", "w1", "w2", "w3", "w4", "w5", "iw0"]))
+                        withMethods: ["wf0", "wf1", "wf2", "wf3", "wf4", "wf5", "iwf0"]))
 
             let fun0 = b.methodSignatures(of: module.getExportedMethod(at: 0), on: exports)
             let fun1 = b.methodSignatures(of: module.getExportedMethod(at: 1), on: exports)
@@ -2348,7 +2402,7 @@ struct JSTyperTests {
             let fun3 = b.methodSignatures(of: module.getExportedMethod(at: 3), on: exports)
             let fun4 = b.methodSignatures(of: module.getExportedMethod(at: 4), on: exports)
             let fun5 = b.methodSignatures(of: module.getExportedMethod(at: 5), on: exports)
-            let reexportedFunction = b.methodSignatures(of: "iw0", on: exports)
+            let reexportedFunction = b.methodSignatures(of: "iwf0", on: exports)
 
             #expect(fun0 == [[] => .undefined])
             #expect(fun1 == [[.integer] => .bigint])
@@ -2529,13 +2583,14 @@ struct JSTyperTests {
 
             let exports = module.loadExports()
             #expect(b.type(of: exports).properties == ["wt0"])
-            #expect(b.type(of: exports).methods == ["w0", "iw0", "iw1", "iw2", "iw3"])
+            #expect(
+                b.type(of: exports).methods == ["wf0", "iwf0", "iwf1", "iwf2", "iwf3"])
             // The re-exported functions convert their arguments and results according to the
             // signature of the import.
-            #expect(b.methodSignatures(of: "iw0", on: exports) == [[.integer] => .undefined])
-            #expect(b.methodSignatures(of: "iw1", on: exports) == [[.bigint] => .bigint])
-            #expect(b.methodSignatures(of: "iw2", on: exports) == [[] => .undefined])
-            #expect(b.methodSignatures(of: "iw3", on: exports) == [[] => .undefined])
+            #expect(b.methodSignatures(of: "iwf0", on: exports) == [[.integer] => .undefined])
+            #expect(b.methodSignatures(of: "iwf1", on: exports) == [[.bigint] => .bigint])
+            #expect(b.methodSignatures(of: "iwf2", on: exports) == [[] => .undefined])
+            #expect(b.methodSignatures(of: "iwf3", on: exports) == [[] => .undefined])
         }
     }
 
@@ -2734,7 +2789,8 @@ struct JSTyperTests {
             #expect(
                 b.type(of: grow)
                     == .unboundFunction(
-                        [.number] => .number, receiver: ObjectGroup.jsWasmMemory.instanceType))
+                        [.plain(.number | .bigint)] => (.number | .bigint),
+                        receiver: ObjectGroup.jsWasmMemory.instanceType))
 
             let wasmTableConstructor = b.getProperty("Table", of: wasm)
             let wasmTable = b.construct(wasmTableConstructor)  // In theory this needs arguments.
@@ -3288,6 +3344,84 @@ struct JSTyperTests {
             }
             let arraySubclassInstance = b.construct(arraySubclass)
             #expect(b.type(of: arraySubclassInstance).Is(.iterable()))
+        }
+    }
+
+    @Test func testCanonicalMutableArrayTypes() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let externArr = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmExternRef(), mutability: true, isFinal: true)
+                ]
+            }[0]
+            let funcArr = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmFuncRef(), mutability: true, isFinal: true)
+                ]
+            }[0]
+            let i8Arr = b.wasmDefineTypeGroup {
+                [b.wasmDefineArrayType(elementType: .wasmPackedI8, mutability: true, isFinal: true)]
+            }[0]
+            let i16Arr = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmPackedI16, mutability: true, isFinal: true)
+                ]
+            }[0]
+
+            // Non-canonical variants: multi-type group, non-final, immutable, or subtyped.
+            let nonSingletonGroup = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmExternRef(), mutability: true, isFinal: true),
+                    b.wasmDefineArrayType(
+                        elementType: .wasmPackedI8, mutability: true, isFinal: true),
+                ]
+            }
+            let nonFinal = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmExternRef(), mutability: true, isFinal: false)
+                ]
+            }[0]
+            let immutable = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmPackedI8, mutability: false, isFinal: true)
+                ]
+            }[0]
+            let subtyped = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmExternRef(), mutability: true, superTypeDef: nonFinal,
+                        isFinal: true)
+                ]
+            }[0]
+
+            let externConstraint = GeneratorStub.Constraint(
+                .wasmTypeDef(), .IsWasmCanonicalExternRefArray)
+            let funcConstraint = GeneratorStub.Constraint(
+                .wasmTypeDef(), .IsWasmCanonicalFuncRefArray)
+            let i8Constraint = GeneratorStub.Constraint(
+                .wasmTypeDef(), .IsWasmCanonicalPackedI8Array)
+            let i16Constraint = GeneratorStub.Constraint(.wasmTypeDef(), .IsWasmPackedI16Array)
+
+            #expect(externConstraint.fulfilled(by: b.type(of: externArr)))
+            #expect(funcConstraint.fulfilled(by: b.type(of: funcArr)))
+            #expect(i8Constraint.fulfilled(by: b.type(of: i8Arr)))
+            #expect(i16Constraint.fulfilled(by: b.type(of: i16Arr)))
+
+            #expect(!externConstraint.fulfilled(by: b.type(of: nonSingletonGroup[0])))
+            #expect(!i8Constraint.fulfilled(by: b.type(of: nonSingletonGroup[1])))
+            #expect(!externConstraint.fulfilled(by: b.type(of: nonFinal)))
+            #expect(!i8Constraint.fulfilled(by: b.type(of: immutable)))
+            #expect(!externConstraint.fulfilled(by: b.type(of: subtyped)))
+            #expect(!externConstraint.fulfilled(by: b.type(of: funcArr)))
         }
     }
 }

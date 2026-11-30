@@ -103,6 +103,52 @@ struct MutatorTests {
         }
     }
 
+    @Test func testBuildIntoTypeGroupPreservesCanonicalBuiltinArrayTypeGroups() {
+        let env = JavaScriptEnvironment()
+        let config = Configuration(logLevel: .error, enableCustomDescriptors: true)
+        let fuzzer = makeMockFuzzer(config: config, environment: env)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.loadInt(1)
+            b.loadInt(2)
+            b.loadInt(3)
+
+            // Four canonical builtin singleton array type groups.
+            for elementType in WasmArrayTypeDescription.canonicalBuiltinElementTypes {
+                b.wasmDefineTypeGroup {
+                    [
+                        b.wasmDefineArrayType(
+                            elementType: elementType, mutability: true, isFinal: true)
+                    ]
+                }
+            }
+            // One non-canonical array type group that should still be expandable.
+            b.wasmDefineTypeGroup {
+                [b.wasmDefineArrayType(elementType: .wasmi32, mutability: true, isFinal: true)]
+            }
+
+            let prog = b.finalize()
+
+            let b2 = fuzzer.makeBuilder()
+            b2.adopting {
+                for instr in prog.code {
+                    if instr.op is WasmEndTypeGroup {
+                        b2.buildIntoTypeGroup(endTypeGroupInstr: instr, by: .generating)
+                    } else {
+                        b2.adopt(instr)
+                    }
+                }
+            }
+            let rebuilt = b2.finalize()
+            let endGroups = rebuilt.code.filter { $0.op is WasmEndTypeGroup }
+            #expect(endGroups.count == 5)
+            for i in 0..<4 {
+                #expect(endGroups[i].numInputs == 1)
+            }
+            #expect(endGroups[4].numInputs > 1)
+        }
+    }
+
     @Test func testCodeGenMutatorNamedStrings() {
         // A generator that deterministically generates a different value each time.
         var called = false
@@ -1161,6 +1207,52 @@ struct MutatorTests {
                 }
             }
             #expect(mutated)
+        }
+    }
+
+    @Test func testFixupMutatorSkipsWorkerFunctions() throws {
+        let fuzzer = makeMockFuzzer()
+        try fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.setProperty("outside", of: b.createObject(with: [:]), to: b.loadInt(42), guard: true)
+            b.buildWorkerFunction(with: .parameters(n: 0)) { _ in
+                b.setProperty(
+                    "inside", of: b.createObject(with: [:]), to: b.loadInt(1), guard: true)
+                b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                    b.setProperty(
+                        "insideNested", of: b.createObject(with: [:]), to: b.loadInt(2),
+                        guard: true)
+                }
+            }
+            b.setProperty("after", of: b.createObject(with: [:]), to: b.loadInt(99), guard: true)
+            let program = b.finalize()
+
+            // Guarded operations are always instrumented, except inside the worker function.
+            let instrumented = try #require(FixupMutator().instrument(program, for: fuzzer))
+            let fixups = instrumented.code.compactMap { $0.op as? Fixup }
+            #expect(fixups.map { $0.originalOperation } == ["SetProperty", "SetProperty"])
+            let setProperties = instrumented.code.compactMap { $0.op as? SetProperty }
+            #expect(setProperties.map { $0.propertyName } == ["inside", "insideNested"])
+            #expect(setProperties.allSatisfy { $0.isGuarded })
+        }
+    }
+
+    @Test func testFixupMutatorOnlyWorkerFunctions() {
+        let fuzzer = makeMockFuzzer()
+        try fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.buildWorkerFunction(with: .parameters(n: 0)) { _ in
+                b.setProperty(
+                    "inside", of: b.createObject(with: [:]), to: b.loadInt(1), guard: true)
+                b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                    b.setProperty(
+                        "insideNested", of: b.createObject(with: [:]), to: b.loadInt(2),
+                        guard: true)
+                }
+            }
+            let program = b.finalize()
+
+            #expect(FixupMutator().instrument(program, for: fuzzer) == nil)
         }
     }
 

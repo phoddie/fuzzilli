@@ -502,6 +502,78 @@ struct LifterTests {
         }
     }
 
+    @Test func testNegativeZeroParenthesization() throws {
+        let fuzzer = makeMockFuzzer()
+        let actual = fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let negZero = b.loadFloat(-0.0)
+            let expRhs = b.loadFloat(4.3)
+            let _ = b.unary(.Minus, negZero)
+            let _ = b.binary(negZero, expRhs, with: .Exp)
+
+            let negNan = b.loadFloat(-Double.nan)
+            let _ = b.unary(.Minus, negNan)
+            let _ = b.binary(negNan, expRhs, with: .Exp)
+
+            let program = b.finalize()
+            return fuzzer.lifter.lift(program)
+        }
+
+        let expected = """
+            -(-0.0);
+            (-0.0) ** 4.3;
+            -NaN;
+            NaN ** 4.3;
+
+            """
+
+        #expect(actual == expected)
+
+        if let runner = JavaScriptExecutor() {
+            let result = try runner.executeScript(actual)
+            #expect(result.isSuccess)
+        }
+    }
+
+    @Test func testPostfixAndPrefixUnaryOperationPrecedenceLifting() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+
+            let b = fuzzer.makeBuilder()
+
+            let v0 = b.loadInt(3)
+            let v1 = b.loadInt(2)
+            let output = b.createNamedVariable(forBuiltin: "output")
+
+            b.callFunction(output, withArgs: [b.unary(.Minus, b.unary(.PostInc, v0))])
+            b.callFunction(output, withArgs: [b.unary(.Minus, b.unary(.PostDec, v0))])
+            b.callFunction(output, withArgs: [b.binary(b.unary(.PostInc, v0), v1, with: .Exp)])
+            b.callFunction(output, withArgs: [b.binary(b.unary(.PostDec, v1), v0, with: .Exp)])
+            b.callFunction(output, withArgs: [b.unary(.Minus, b.unary(.PreInc, v0))])
+            b.callFunction(output, withArgs: [b.unary(.Minus, b.unary(.PreDec, v0))])
+            b.callFunction(output, withArgs: [b.binary(b.unary(.PreInc, v1), v0, with: .Exp)])
+
+            let program = b.finalize()
+            let actual = fuzzer.lifter.lift(program)
+
+            let expected = """
+                let v0 = 3;
+                let v1 = 2;
+                output(-v0++);
+                output(-v0--);
+                output(v0++ ** v1);
+                output(v1-- ** v0);
+                output(-(++v0));
+                output(-(--v0));
+                output((++v1) ** v0);
+
+                """
+
+            #expect(actual == expected)
+        }
+    }
+
     @Test func testExpressionUninlining() {
         let fuzzer = makeMockFuzzer()
         fuzzer.sync {
@@ -1691,6 +1763,147 @@ struct LifterTests {
 
             #expect(actual == expected)
 
+        }
+    }
+
+    @Test func testRegExpInCodeString() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let code = b.buildCodeString {
+                let regExp = b.loadRegExp("(a)\\1", RegExpFlags())
+                b.callMethod("test", on: regExp, withArgs: [b.loadString("aa")])
+                let innerCode = b.buildCodeString {
+                    let regExp = b.loadRegExp("(b)\\1", RegExpFlags())
+                    b.callMethod("test", on: regExp, withArgs: [b.loadString("bb")])
+                }
+                let eval = b.createNamedVariable(forBuiltin: "eval")
+                b.callFunction(eval, withArgs: [innerCode])
+            }
+            let eval = b.createNamedVariable(forBuiltin: "eval")
+            b.callFunction(eval, withArgs: [code])
+
+            let program = b.finalize()
+            let actual = fuzzer.lifter.lift(program)
+
+            // Each enclosing template literal consumes one level of escaping, so the
+            // backslash in the regexp needs to be escaped once per nesting level.
+            let expected = """
+                const v0 = `
+                    /(a)\\\\1/.test("aa");
+                    const v4 = \\`
+                        /(b)\\\\\\\\1/.test("bb");
+                    \\`;
+                    eval(v4);
+                `;
+                eval(v0);
+
+                """
+
+            #expect(actual == expected)
+        }
+    }
+
+    @Test func testTemplateStringInCodeString() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let code = b.buildCodeString {
+                let marker = b.callFunction(b.createNamedVariable(forBuiltin: "getMarker"))
+                b.createTemplateString(
+                    from: ["foo", "bar", "baz"], interpolating: [marker, marker])
+                let innerCode = b.buildCodeString {
+                    let marker = b.callFunction(b.createNamedVariable(forBuiltin: "getMarker"))
+                    b.createTemplateString(
+                        from: ["foo", "bar", "baz"], interpolating: [marker, marker])
+                }
+                let eval = b.createNamedVariable(forBuiltin: "eval")
+                b.callFunction(eval, withArgs: [innerCode])
+            }
+            let eval = b.createNamedVariable(forBuiltin: "eval")
+            b.callFunction(eval, withArgs: [code])
+
+            let program = b.finalize()
+            let actual = fuzzer.lifter.lift(program)
+
+            // The substitutions of the inner template strings must not be evaluated by the
+            // enclosing template literals, so "${" needs to be escaped once per nesting level.
+            let expected = """
+                const v0 = `
+                    const v2 = getMarker();
+                    \\`foo\\${v2}bar\\${v2}baz\\`;
+                    const v4 = \\`
+                        const v6 = getMarker();
+                        \\\\\\`foo\\\\\\${v6}bar\\\\\\${v6}baz\\\\\\`;
+                    \\`;
+                    eval(v4);
+                `;
+                eval(v0);
+
+                """
+
+            #expect(actual == expected)
+        }
+    }
+
+    @Test func testInlinedStringInCodeString() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            // The string is defined outside of the code string, but since it's a pure expression,
+            // it gets inlined into its use inside the code string and must be escaped there.
+            let str = b.loadString("a`b${c}\\n")
+            let code = b.buildCodeString {
+                let print = b.createNamedVariable(forBuiltin: "print")
+                b.callFunction(print, withArgs: [str])
+            }
+            let eval = b.createNamedVariable(forBuiltin: "eval")
+            b.callFunction(eval, withArgs: [code])
+
+            let program = b.finalize()
+            let actual = fuzzer.lifter.lift(program)
+
+            let expected = """
+                const v1 = `
+                    print("a\\`b\\${c}\\\\n");
+                `;
+                eval(v1);
+
+                """
+
+            #expect(actual == expected)
+        }
+    }
+
+    @Test func testRealmCodeStringLifting() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let realmBuiltin = b.createNamedVariable(forBuiltin: "Realm")
+            let realm = b.callMethod("create", on: realmBuiltin)
+            let code = b.buildRealmCodeString {
+                let regExp = b.loadRegExp("(a)\\1", RegExpFlags())
+                b.callMethod("test", on: regExp, withArgs: [b.loadString("aa")])
+            }
+            b.callMethod("eval", on: realmBuiltin, withArgs: [realm, code])
+
+            let program = b.finalize()
+            let actual = fuzzer.lifter.lift(program)
+
+            let expected = """
+                const v1 = Realm.create();
+                const v2 = `
+                    /(a)\\\\1/.test("aa");
+                `;
+                Realm.eval(v1, v2);
+
+                """
+
+            #expect(actual == expected)
         }
     }
 
@@ -5698,7 +5911,7 @@ struct LifterTests {
                 \(JavaScriptLifter.wasmProxyPrefix)
                 const v0 = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
                     0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-                ]), { builtins: ['js-string'] }), fuzzing_imports);
+                ]), { builtins: ['js-string', 'js-prototypes'] }), fuzzing_imports);
 
                 """
 
@@ -5747,6 +5960,104 @@ struct LifterTests {
                 // JS_BUNDLE_MODULE_ENTRYPOINT
                 import { ex1 as v3, ex2 as v4 } from "module.mjs";
                 v3 + v4;
+
+                """
+
+            #expect(actual == expected)
+        }
+    }
+
+    // Returns the given prefix code the way the lifter emits it (e.g. without empty lines and
+    // comments). The otherwise empty writer is only used to process the prefix code; the tests
+    // below replace it in the lifted output with a placeholder.
+    private func liftedPrefixCode(_ code: String) -> String {
+        var writer = ScriptWriter(stripComments: true)
+        writer.emitBlock(code)
+        return writer.code
+    }
+
+    // The wasm proxy prefix is the smallest lifter boilerplate; like the runtime-assisted mutator
+    // prefixes, it must be put into a separate bundle script.
+    @Test func testBundleLiftingWithLifterBoilerplate() {
+        let config = Configuration(logLevel: .error, generateBundle: true)
+        let fuzzer = makeMockFuzzer(config: config)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.buildBundleModuleEntryPoint {
+                b.rawWasmModule(bytes: [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+            }
+
+            let program = b.finalize()
+            let prefixCode = liftedPrefixCode(JavaScriptLifter.wasmProxyPrefix)
+            let actual = fuzzer.lifter.lift(program).replacingOccurrences(
+                of: prefixCode, with: "WASM_PROXY_PREFIX\n")
+
+            let expected = """
+                // JS_BUNDLE_SCRIPT
+                WASM_PROXY_PREFIX
+                // JS_BUNDLE_MODULE_ENTRYPOINT
+                const v0 = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([
+                    0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+                ]), { builtins: ['js-string', 'js-prototypes'] }), fuzzing_imports);
+
+                """
+
+            #expect(actual == expected)
+        }
+    }
+
+    @Test func testBundleLiftingWithProbe() {
+        let config = Configuration(logLevel: .error, generateBundle: true)
+        let fuzzer = makeMockFuzzer(config: config)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.buildBundleModuleEntryPoint {
+                let v = b.loadInt(42)
+                b.probe(v, id: "v0")
+            }
+
+            let program = b.finalize()
+            let prefixCode = liftedPrefixCode(JavaScriptProbeLifting.prefixCode)
+            let actual = fuzzer.lifter.lift(program).replacingOccurrences(
+                of: prefixCode, with: "PROBE_PREFIX\n")
+
+            let expected = """
+                // JS_BUNDLE_SCRIPT
+                PROBE_PREFIX
+                // JS_BUNDLE_MODULE_ENTRYPOINT
+                Probe.probe("v0", 42);
+                // JS_BUNDLE_SCRIPT
+                Probe.reportResults();
+
+                """
+
+            #expect(actual == expected)
+        }
+    }
+
+    @Test func testBundleLiftingWithNonEmptyPrefixes() {
+        let config = Configuration(logLevel: .error, generateBundle: true)
+        let fuzzer = makeMockFuzzer(config: config)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.buildBundleModuleEntryPoint {
+                let Object = b.createNamedVariable(forBuiltin: "Object")
+                b.construct(Object)
+            }
+
+            let program = b.finalize()
+            let lifter = JavaScriptLifter(
+                prefix: "function prefixHelper() {}", suffix: "prefixHelper();",
+                ecmaVersion: .es6, environment: fuzzer.environment)
+            let actual = lifter.lift(program)
+
+            let expected = """
+                // JS_BUNDLE_SCRIPT
+                function prefixHelper() {}
+                // JS_BUNDLE_MODULE_ENTRYPOINT
+                new Object();
+                // JS_BUNDLE_SCRIPT
+                prefixHelper();
 
                 """
 
@@ -6197,6 +6508,99 @@ struct LifterTests {
 
                 """
             #expect(actual == expected)
+        }
+    }
+
+    @Test func testCreateWasmGlobalFloatSpecialValuesLifting() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            b.createWasmGlobal(value: .wasmf32(.nan), isMutable: true)
+            b.createWasmGlobal(value: .wasmf32(-.nan), isMutable: false)
+            b.createWasmGlobal(value: .wasmf32(.infinity), isMutable: true)
+            b.createWasmGlobal(value: .wasmf32(-.infinity), isMutable: false)
+            b.createWasmGlobal(value: .wasmf32(-0.0), isMutable: true)
+            b.createWasmGlobal(value: .wasmf64(.nan), isMutable: false)
+            b.createWasmGlobal(value: .wasmf64(-.nan), isMutable: true)
+            b.createWasmGlobal(value: .wasmf64(.infinity), isMutable: false)
+            b.createWasmGlobal(value: .wasmf64(-.infinity), isMutable: true)
+            b.createWasmGlobal(value: .wasmf64(-0.0), isMutable: false)
+
+            let program = b.finalize()
+            let actual = fuzzer.lifter.lift(program)
+
+            let expected = """
+                let v0 = new WebAssembly.Global({ value: "f32", mutable: true }, NaN);
+                let v1 = new WebAssembly.Global({ value: "f32", mutable: false }, NaN);
+                let v2 = new WebAssembly.Global({ value: "f32", mutable: true }, Infinity);
+                let v3 = new WebAssembly.Global({ value: "f32", mutable: false }, -Infinity);
+                let v4 = new WebAssembly.Global({ value: "f32", mutable: true }, -0.0);
+                let v5 = new WebAssembly.Global({ value: "f64", mutable: false }, NaN);
+                let v6 = new WebAssembly.Global({ value: "f64", mutable: true }, NaN);
+                let v7 = new WebAssembly.Global({ value: "f64", mutable: false }, Infinity);
+                let v8 = new WebAssembly.Global({ value: "f64", mutable: true }, -Infinity);
+                let v9 = new WebAssembly.Global({ value: "f64", mutable: false }, -0.0);
+
+                """
+            #expect(actual == expected)
+        }
+    }
+
+    @Test func testWasmJSPrototypesConfigureAllLifting() {
+        let config = Configuration(logLevel: .error, enableCustomDescriptors: true)
+        let fuzzer = makeMockFuzzer(config: config)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            let protosType = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmExternRef(), mutability: true, isFinal: true)
+                ]
+            }[0]
+            let funcsType = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmFuncRef(), mutability: true, isFinal: true)
+                ]
+            }[0]
+            let dataType = b.wasmDefineTypeGroup {
+                [b.wasmDefineArrayType(elementType: .wasmPackedI8, mutability: true, isFinal: true)]
+            }[0]
+
+            b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [] => []) { function, _, _ in
+                    let protos = function.wasmArrayNewFixed(arrayType: protosType, elements: [])
+                    let funcs = function.wasmArrayNewFixed(arrayType: funcsType, elements: [])
+                    let data = function.wasmArrayNewFixed(
+                        arrayType: dataType, elements: [function.consti32(0)])
+                    let ctors = function.wasmRefNull(type: .wasmExternRef())
+                    function.wasmJSPrototypesConfigureAll(
+                        prototypes: protos, functions: funcs, data: data, constructors: ctors)
+                    return []
+                }
+            }
+
+            b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [] => []) { function, _, _ in
+                    let str = function.wasmStringConstant("hi")
+                    _ = function.wasmJSStringLength(str)
+                    let protos = function.wasmArrayNewFixed(arrayType: protosType, elements: [])
+                    let funcs = function.wasmArrayNewFixed(arrayType: funcsType, elements: [])
+                    let data = function.wasmArrayNewFixed(
+                        arrayType: dataType, elements: [function.consti32(0)])
+                    let ctors = function.wasmRefNull(type: .wasmExternRef())
+                    function.wasmJSPrototypesConfigureAll(
+                        prototypes: protos, functions: funcs, data: data, constructors: ctors)
+                    return []
+                }
+            }
+
+            let actual = fuzzer.lifter.lift(b.finalize())
+            #expect(actual.contains("{ builtins: ['js-prototypes'] }"))
+            #expect(
+                actual.contains(
+                    "{ builtins: ['js-string', 'js-prototypes'], importedStringConstants: '\"' }"))
         }
     }
 }

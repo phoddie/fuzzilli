@@ -67,7 +67,12 @@ class TerminalUI {
 
         fuzzer.registerEventListener(for: fuzzer.events.CrashFound) { crash in
             if crash.isUnique {
+                let timeSinceLastInterestingProgram = -self.lastInterestingProgramFound
+                    .timeIntervalSinceNow
                 print("########## Unique Crash Found ##########")
+                print(
+                    "Crash Stats: corpus: \(fuzzer.corpus.name), uptime: \(Int(fuzzer.uptime()))s, timeSinceLastInterestingSample: \(Int(timeSinceLastInterestingProgram))s, corpusSize: \(fuzzer.corpus.size), coverage: \(String(format: "%.2f%%", fuzzer.evaluator.currentScore * 100)), behaviour: \(crash.behaviour.rawValue)"
+                )
                 print(fuzzer.lifter.lift(crash.program, withOptions: .includeComments))
             }
         }
@@ -138,11 +143,18 @@ class TerminalUI {
             state = "Fuzzing (with \(fuzzer.engine.name))"
         }
 
-        let timeSinceLastInterestingProgram = -lastInterestingProgramFound.timeIntervalSinceNow
-
         let maybeAvgCorpusSize =
             stats.numChildNodes > 0 ? " (global average: \(Int(stats.avgCorpusSize)))" : ""
 
+        if fuzzer.config.machineReadableStats,
+            let json = Statistics.machineReadableFuzzerStats(
+                stats,
+                of: fuzzer,
+                state: state
+            )
+        {
+            print(json)
+        }
         if let tag = fuzzer.config.tag {
             print("Fuzzer Statistics (tag: \(tag))")
         } else {
@@ -160,7 +172,7 @@ class TerminalUI {
             Uptime:                       \(formatTimeInterval(fuzzer.uptime()))
             Total Samples:                \(stats.totalSamples)
             Interesting Samples Found:    \(stats.interestingSamples)
-            Last Interesting Sample:      \(formatTimeInterval(timeSinceLastInterestingProgram))
+            Last Interesting Sample:      \(formatTimeInterval(stats.lastInterestingSample))
             Valid Samples Found:          \(stats.validSamples)
             Corpus Size:                  \(fuzzer.corpus.size)\(maybeAvgCorpusSize)
             Parent Instance Import Rate:  \(String(format: "%.2f%%", stats.parentInstanceImportRate * 100))
@@ -170,6 +182,7 @@ class TerminalUI {
             Crashes Found:                \(stats.crashingSamples)\(differentialsLine)
             Timeouts Hit:                 \(stats.timedOutSamples)
             Aspect Intersection Nil:      \(stats.aspectIntersectionNilCount)
+            Aspect Intersection Nil Rate: \(String(format: "%.2f%%", stats.aspectIntersectionNilRate * 100))
             Coverage:                     \(String(format: "%.2f%%", stats.coverage * 100))
             Avg. program size:            \(String(format: "%.2f", stats.avgProgramSize))
             Avg. corpus program size:     \(String(format: "%.2f", stats.avgCorpusProgramSize))

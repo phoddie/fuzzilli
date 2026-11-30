@@ -17,6 +17,59 @@ import Testing
 @testable import Fuzzilli
 
 struct ProgramBuilderTests {
+    @Test func testIsInsideSeparateGlobalScope() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            #expect(!b.isInsideSeparateGlobalScope)
+            b.buildWorkerFunction(with: .parameters(n: 0)) { _ in
+                #expect(b.isInsideSeparateGlobalScope)
+                // Functions don't propagate the surrounding context, but they are still inside the
+                // separate global scope.
+                b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                    #expect(b.isInsideSeparateGlobalScope)
+                }
+                b.buildIf(b.loadBool(true)) {
+                    #expect(b.isInsideSeparateGlobalScope)
+                }
+                b.buildWorkerFunction(with: .parameters(n: 0)) { _ in
+                    #expect(b.isInsideSeparateGlobalScope)
+                }
+                #expect(b.isInsideSeparateGlobalScope)
+            }
+            #expect(!b.isInsideSeparateGlobalScope)
+        }
+    }
+
+    @Test func testRealmCodeStringHidesVariables() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            let outer = b.loadInt(42)
+            #expect(!b.isInsideSeparateGlobalScope)
+
+            var inner: Variable? = nil
+            let code = b.buildRealmCodeString {
+                #expect(b.isInsideSeparateGlobalScope)
+                // Neither the outer variables nor the code string variable itself are visible
+                // inside the code string.
+                #expect(b.numberOfVisibleVariables == 0)
+                inner = b.loadInt(1)
+                #expect(b.visibleVariables == [inner!])
+                b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                    #expect(b.isInsideSeparateGlobalScope)
+                    #expect(!b.visibleVariables.contains(outer))
+                }
+            }
+
+            #expect(!b.isInsideSeparateGlobalScope)
+            #expect(b.visibleVariables.contains(outer))
+            #expect(b.visibleVariables.contains(code))
+            #expect(!b.visibleVariables.contains(inner!))
+            #expect(b.type(of: code).Is(.realmCodeString))
+        }
+    }
+
     @Test func testConstructorTypeGenerationForAllGroups() {
         let fuzzer = makeMockFuzzer()
         fuzzer.sync {
@@ -139,7 +192,26 @@ struct ProgramBuilderTests {
 
             b.buildPrefix()
 
-            #expect(b.numberOfVisibleVariables >= 5)
+            #expect(b.numberOfVisibleJsVariables >= 10)
+            _ = b.finalize()
+
+            // Even if WasmTypeGroupWithAllTypesGenerator is selected frequently during prefix
+            // building, buildPrefix must still produce the requested number of JS variables.
+            let wasmTypeGroupGen = fuzzer.codeGenerators.first {
+                $0.name == "WasmTypeGroupWithAllTypesGenerator"
+            }!
+            let intGen = fuzzer.codeGenerators.first {
+                $0.name == "IntegerGenerator"
+            }!
+            let typeDefGenerators = fuzzer.codeGenerators.filter {
+                $0.requiredContext.contains(.wasmTypeGroup)
+            }
+            fuzzer.setCodeGenerators(
+                WeightedList<CodeGenerator>(
+                    [(wasmTypeGroupGen, 10), (intGen, 1)] + typeDefGenerators.map { ($0, 1) }
+                ))
+            b.buildPrefix(n: 5)
+            #expect(b.numberOfVisibleJsVariables >= 5)
         }
     }
 
@@ -919,6 +991,157 @@ struct ProgramBuilderTests {
 
             let program = b.finalize()
             #expect(program.size == 36)
+        }
+    }
+
+    @Test func testPendingPrivateMembersFlushedOnAdopt() throws {
+        let fuzzer = makeMockFuzzer()
+        try fuzzer.sync {
+            let b1 = fuzzer.makeBuilder()
+            b1.buildClassDefinition { cls in
+                cls.addInstanceMethod("m", with: .parameters(n: 0)) { _ in }
+            }
+            let original = b1.finalize()
+
+            let propGenerator = fuzzer.codeGenerators.first {
+                $0.name == "PrivatePropertyRetrievalGenerator"
+            }!
+            let methodGenerator = fuzzer.codeGenerators.first {
+                $0.name == "PrivateMethodCallGenerator"
+            }!
+
+            let b2 = fuzzer.makeBuilder()
+            b2.adopting {
+                for instr in original.code {
+                    b2.adopt(instr)
+                    if instr.op is BeginClassMethod {
+                        let thisVar = b2.currentClassDefinition.currentThisVariable!
+                        _ = propGenerator.parts[0].run(in: b2, with: [thisVar])
+                        _ = methodGenerator.parts[0].run(in: b2, with: [thisVar])
+                        #expect(b2.currentClassDefinition.pendingPrivateProperties.count == 1)
+                        #expect(b2.currentClassDefinition.pendingPrivateMethods.count == 1)
+                    }
+                }
+            }
+            let adopted = b2.finalize()
+
+            #expect(adopted.code.contains(where: { $0.op is ClassAddPrivateProperty }))
+            #expect(adopted.code.contains(where: { $0.op is BeginClassPrivateMethod }))
+            #expect(adopted.code.contains(where: { $0.op is EndClassPrivateMethod }))
+
+            if let runner = JavaScriptExecutor() {
+                let js = fuzzer.lifter.lift(adopted)
+                let result = try runner.executeScript(js)
+                #expect(result.isSuccess, "\(result.output)\n\(result.error)\nScript:\n\(js)")
+            }
+        }
+    }
+
+    @Test func testSplicingPrivateMemberAccessIntoClass() throws {
+        var getPropIndex = -1
+        var callMethodIndex = -1
+        let fuzzer = makeMockFuzzer()
+        try fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.buildClassDefinition { cls in
+                cls.addPrivateInstanceProperty("a")
+                cls.addPrivateInstanceMethod("m", with: .parameters(n: 0)) { _ in }
+                cls.addInstanceMethod("f", with: .parameters(n: 0)) { _ in
+                    let obj = b.createObject(with: [:])
+                    getPropIndex = b.indexOfNextInstruction()
+                    b.getPrivateProperty("a", of: obj, guard: true)
+                    callMethodIndex = b.indexOfNextInstruction()
+                    b.callPrivateMethod("m", on: obj, guard: true)
+                }
+            }
+            let donor = b.finalize()
+
+            b.buildClassDefinition { cls in
+                cls.addInstanceMethod("g", with: .parameters(n: 0)) { _ in
+                    #expect(b.splice(from: donor, at: getPropIndex, mergeDataFlow: false))
+                    #expect(b.splice(from: donor, at: callMethodIndex, mergeDataFlow: false))
+                    #expect(b.currentClassDefinition.pendingPrivateProperties == ["a"])
+                    #expect(b.currentClassDefinition.pendingPrivateMethods == ["m"])
+                }
+            }
+            let spliced = b.finalize()
+
+            #expect(spliced.code.contains(where: { $0.op is ClassAddPrivateProperty }))
+            #expect(spliced.code.contains(where: { $0.op is BeginClassPrivateMethod }))
+            #expect(spliced.code.contains(where: { $0.op is EndClassPrivateMethod }))
+
+            if let runner = JavaScriptExecutor() {
+                let js = fuzzer.lifter.lift(spliced)
+                let result = try runner.executeScript(js)
+                #expect(result.isSuccess, "\(result.output)\n\(result.error)\nScript:\n\(js)")
+            }
+        }
+    }
+
+    @Test func testPendingPrivateMemberReuse() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.buildClassDefinition { cls in
+                cls.addInstanceMethod("f", with: .parameters(n: 0)) { _ in
+                    let thisVar = cls.currentThisVariable!
+                    let (_, prop1) = cls.selectOrRegisterPendingPrivateProperty(
+                        forReceiver: thisVar, in: b)
+                    let (_, prop2) = cls.selectOrRegisterPendingPrivateProperty(
+                        forReceiver: thisVar, in: b)
+                    #expect(prop1 == prop2)
+                    #expect(cls.pendingPrivateProperties == [prop1])
+
+                    let (_, method1) = cls.selectOrRegisterPendingPrivateMethod(
+                        forReceiver: thisVar, in: b)
+                    let (_, method2) = cls.selectOrRegisterPendingPrivateMethod(
+                        forReceiver: thisVar, in: b)
+                    #expect(method1 == method2)
+                    #expect(cls.pendingPrivateMethods == [method1])
+                }
+            }
+            _ = b.finalize()
+        }
+    }
+
+    @Test func testDuplicatePrivateMembersRenamedOnAdopt() throws {
+        let fuzzer = makeMockFuzzer()
+        try fuzzer.sync {
+            let b1 = fuzzer.makeBuilder()
+            b1.buildClassDefinition { cls in
+                cls.addPrivateInstanceProperty("a")
+                cls.addPrivateInstanceMethod("m", with: .parameters(n: 0)) { _ in }
+            }
+            let original = b1.finalize()
+
+            let b2 = fuzzer.makeBuilder()
+            b2.adopting {
+                for instr in original.code {
+                    b2.adopt(instr)
+                    if instr.op is BeginClassDefinition {
+                        b2.currentClassDefinition.addPrivateInstanceProperty("a")
+                        b2.currentClassDefinition.addPrivateInstanceMethod(
+                            "m", with: .parameters(n: 0)
+                        ) { _ in }
+                    }
+                }
+            }
+            let adopted = b2.finalize()
+
+            let propNames = adopted.code.compactMap {
+                ($0.op as? ClassAddPrivateProperty)?.propertyName
+            }
+            let methodNames = adopted.code.compactMap {
+                ($0.op as? BeginClassPrivateMethod)?.methodName
+            }
+            #expect(propNames.count == 2 && Set(propNames).count == 2)
+            #expect(methodNames.count == 2 && Set(methodNames).count == 2)
+
+            if let runner = JavaScriptExecutor() {
+                let js = fuzzer.lifter.lift(adopted)
+                let result = try runner.executeScript(js)
+                #expect(result.isSuccess, "\(result.output)\n\(result.error)\nScript:\n\(js)")
+            }
         }
     }
 
@@ -3148,6 +3371,30 @@ struct ProgramBuilderTests {
         }
     }
 
+    @Test func testFindOrGenerateTypeWasmJsObjects() {
+        let fuzzer = makeMockFuzzer()
+
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.loadInt(42)
+
+            #expect(b.randomVariable(ofTypeOrSubtype: ObjectGroup.jsWasmGlobal.instanceType) == nil)
+            let wasmGlobal = b.findOrGenerateType(ObjectGroup.jsWasmGlobal.instanceType)
+            #expect(b.type(of: wasmGlobal).Is(ObjectGroup.jsWasmGlobal.instanceType))
+            #expect(b.type(of: wasmGlobal).isWasmGlobalType)
+
+            #expect(b.randomVariable(ofTypeOrSubtype: ObjectGroup.jsWasmMemory.instanceType) == nil)
+            let wasmMemory = b.findOrGenerateType(ObjectGroup.jsWasmMemory.instanceType)
+            #expect(b.type(of: wasmMemory).Is(ObjectGroup.jsWasmMemory.instanceType))
+            #expect(b.type(of: wasmMemory).isWasmMemoryType)
+
+            #expect(b.randomVariable(ofTypeOrSubtype: ObjectGroup.wasmTable.instanceType) == nil)
+            let wasmTable = b.findOrGenerateType(ObjectGroup.wasmTable.instanceType)
+            #expect(b.type(of: wasmTable).Is(ObjectGroup.wasmTable.instanceType))
+            #expect(b.type(of: wasmTable).isWasmTableType)
+        }
+    }
+
     @Test func testCodeGeneratorWithPreferredInputDependencyResolution() {
         let fuzzer = makeMockFuzzer()
         fuzzer.sync {
@@ -3845,7 +4092,7 @@ struct ProgramBuilderTests {
             for _ in 0..<numPrograms {
                 fuzzer.sync {
                     let b = fuzzer.makeBuilder()
-                    b.buildPrefix()
+                    b.loadInt(123)
 
                     // TODO(mliedtke): The mechanism needs to learn how to resolve nested input +
                     // context dependencies.
@@ -3880,13 +4127,39 @@ struct ProgramBuilderTests {
             }
         }
 
-        test("WasmArrayNewGenerator", expectAny: WasmArrayNewDefault.self, WasmArrayNewFixed.self)
+        test(
+            "WasmArrayNewGenerator",
+            expectAny: WasmArrayNew.self, WasmArrayNewDefault.self, WasmArrayNewFixed.self)
         test("WasmStructNewDefaultGenerator", expectAny: WasmStructNewDefault.self)
         test("WasmArrayGetGenerator", expectAny: WasmArrayGet.self, requiresTypes: true)
         test("WasmStructGetGenerator", expectAny: WasmStructGet.self, requiresTypes: true)
         test("WasmThrowRefGenerator", expectAny: WasmThrowRef.self)
         test("WasmExternConvertAnyGenerator", expectAny: WasmExternConvertAny.self)
         test("WasmAnyConvertExternGenerator", expectAny: WasmAnyConvertExtern.self)
+
+        // Verify that WasmModuleGenerator emits a WasmTypeGroup when no Wasm type definitions are
+        // visible in scope, and that it does not emit a duplicate WasmTypeGroup when a Wasm type
+        // definition is already visible in scope.
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b1 = fuzzer.makeBuilder()
+            b1.loadInt(123)
+            let moduleGen = fuzzer.codeGenerators.filter { $0.name == "WasmModuleGenerator" }[0]
+            _ = b1.complete(generator: moduleGen, withBudget: 5)
+            let program1 = b1.finalize()
+            #expect(
+                program1.code.filter { $0.op is WasmBeginTypeGroup }.count == 1)
+
+            let b2 = fuzzer.makeBuilder()
+            b2.loadInt(123)
+            b2.wasmDefineTypeGroup {
+                [b2.wasmDefineArrayType(elementType: .wasmi32, mutability: true)]
+            }
+            _ = b2.complete(generator: moduleGen, withBudget: 5)
+            let program2 = b2.finalize()
+            #expect(
+                program2.code.filter { $0.op is WasmBeginTypeGroup }.count == 1)
+        }
     }
 
     @Test func testWasmHasUnresolvedSelfReferences() throws {
@@ -3965,6 +4238,28 @@ struct ProgramBuilderTests {
         }
     }
 
+    @Test func testRandomWasmJsCompatibleSignatures() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let typeGroup = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineSignatureType(signature: [.wasmSimd128] => [], indexTypes: []),
+                    b.wasmDefineSignatureType(signature: [.wasmExnRef()] => [], indexTypes: []),
+                ]
+            }
+            #expect(b.randomWasmFunctionSignatureTypeDef(isJsCompatible: true) == nil)
+            let nonJsSig = b.randomWasmFunctionSignatureTypeDef(isJsCompatible: false)
+            #expect(nonJsSig != nil && typeGroup.contains(nonJsSig!))
+
+            let jsSigDef = b.wasmDefineTypeGroup {
+                [b.wasmDefineSignatureType(signature: [.wasmi32] => [.wasmi64], indexTypes: [])]
+            }[0]
+            #expect(b.randomWasmFunctionSignatureTypeDef(isJsCompatible: true) == jsSigDef)
+        }
+    }
+
     // TODO: Fix these generators and remove them from this list.
     // Except for `DynamicImportGenerator`, they all seem to succeed in FuzzilliCli runs.
     static let knownUnbuildableGenerators: Set<String> = [
@@ -4021,6 +4316,27 @@ struct ProgramBuilderTests {
             if !succeeded {
                 Issue.record("\(generator.name) always failed to complete.")
             }
+        }
+    }
+
+    @Test func testCodeGeneratorWeights() {
+        let allGenerators =
+            CodeGenerators
+            + wasmCodeGenerators(enableCustomDescriptors: true)
+            + [BinaryenWasmGenerator]
+        let generatorNames = Set(allGenerators.map { $0.name })
+        #expect(generatorNames.count == allGenerators.count)
+
+        for generatorName in generatorNames {
+            #expect(
+                codeGeneratorWeights[generatorName] != nil,
+                "Missing weight for CodeGenerator \(generatorName) in CodeGeneratorWeights.swift")
+        }
+        for weightKey in codeGeneratorWeights.keys {
+            #expect(
+                generatorNames.contains(weightKey),
+                "Orphaned weight for non-existent CodeGenerator \(weightKey) in CodeGeneratorWeights.swift"
+            )
         }
     }
 
@@ -4940,6 +5256,80 @@ struct ProgramBuilderTests {
                     of: "GenRecursionRoot")!)
         }
     }
+
+    @Test func testRecursiveCodeGenerationBudgetInWasmModuleAndFunction() {
+        let fuzzer = makeMockFuzzer()
+        fuzzer.sync {
+            let wasmModuleGenerator = fuzzer.codeGenerators.first {
+                $0.name == "WasmModuleGenerator"
+            }!
+            let wasmFunctionGenerator = fuzzer.codeGenerators.first {
+                $0.name == "WasmFunctionGenerator"
+            }!
+            let wasmArrayTypeGenerator = fuzzer.codeGenerators.first {
+                $0.name == "WasmArrayTypeGenerator"
+            }!
+
+            var bodyGeneratorInvocations = 0
+            let wasmBodyGenerator = CodeGenerator(
+                "WasmBodyGenerator", inContext: .single(.wasmFunction), produces: [.wasmi32],
+                useInPrefix: true
+            ) { b in
+                bodyGeneratorInvocations += 1
+                b.currentWasmModule.currentWasmFunction.consti32(1337)
+            }
+
+            fuzzer.setCodeGenerators(
+                WeightedList<CodeGenerator>([
+                    (wasmModuleGenerator, 1),
+                    (wasmFunctionGenerator, 1),
+                    (wasmArrayTypeGenerator, 1),
+                    (wasmBodyGenerator, 1),
+                ]))
+
+            // Test 1: Completing WasmModuleGenerator with budget 2 (i.e. defaultCodeGenerationAmount / splitFactor)
+            // keeps the .wasm module-level yield budget small (2) while boosting the newly entered
+            // WasmFunctionGenerator's .wasmFunction body budget to at least defaultWasmFunctionCodeGenerationAmount (10).
+            do {
+                let b = fuzzer.makeBuilder()
+                b.loadInt(42)
+                let numInstructions = b.complete(generator: wasmModuleGenerator, withBudget: 2)
+                let program = b.finalize()
+
+                #expect(numInstructions > 0)
+                #expect(bodyGeneratorInvocations >= defaultWasmFunctionCodeGenerationAmount)
+                #expect(
+                    program.code.contains { instr in
+                        if case .consti32(let op) = instr.op.opcode {
+                            return op.value == 1337
+                        }
+                        return false
+                    })
+            }
+
+            // Test 2: b.build(n: defaultCodeGenerationAmount, by: .generating) (n = 5) has sufficient
+            // budget to recursively enter WasmModuleGenerator -> WasmFunctionGenerator and populate
+            // the function body with at least defaultWasmFunctionCodeGenerationAmount instructions.
+            bodyGeneratorInvocations = 0
+            do {
+                let b = fuzzer.makeBuilder()
+                b.loadInt(42)
+                b.build(n: defaultCodeGenerationAmount, by: .generating)
+                let program = b.finalize()
+
+                #expect(bodyGeneratorInvocations >= defaultWasmFunctionCodeGenerationAmount)
+                #expect(program.code.contains { $0.op is BeginWasmModule })
+                #expect(program.code.contains { $0.op is BeginWasmFunction })
+                #expect(
+                    program.code.contains { instr in
+                        if case .consti32(let op) = instr.op.opcode {
+                            return op.value == 1337
+                        }
+                        return false
+                    })
+            }
+        }
+    }
 }
 
 struct ProgramBuilderRuntimeDataTests {
@@ -4980,6 +5370,10 @@ struct ProgramBuilderRuntimeDataTests {
             do {
                 let v2 = 0;
                 do {
+                    let v4 = 0;
+                    do {
+                        ++v4;
+                    } while (v4 < 3)
                     ++v2;
                 } while (v2 < 3)
                 ++v0;
@@ -5011,6 +5405,7 @@ struct ProgramBuilderRuntimeDataTests {
                 },
             ])
         let expected = """
+            (6 + 7) + 8;
             (3 + 4) + 5;
             (0 + 1) + 2;
 

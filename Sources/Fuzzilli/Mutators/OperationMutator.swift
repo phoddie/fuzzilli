@@ -371,14 +371,17 @@ public class OperationMutator: BaseInstructionMutator {
             }
             newOp = CreateWasmGlobal(value: wasmGlobal, isMutable: probability(0.5))
         case .createWasmMemory(let op):
-            // TODO(evih): Implement shared memories.
+            let isShared = op.memType.isShared
+            let isMemory64 = op.memType.isMemory64
             let newMinPages = Int.random(in: 0..<10)
+            let maxPagesLimit = WasmConstants.specMaxWasmMemPages(isMemory64: isMemory64)
             let newMaxPages =
-                probability(0.5)
-                ? nil : Int.random(in: newMinPages...WasmConstants.specMaxWasmMem32Pages)
+                !isShared && probability(0.5)
+                ? nil : Int.random(in: newMinPages...maxPagesLimit)
             newOp = CreateWasmMemory(
                 limits: Limits(min: newMinPages, max: newMaxPages),
-                isMemory64: op.memType.isMemory64)
+                isShared: isShared,
+                isMemory64: isMemory64)
         case .createWasmTable(let op):
             let newMinSize = Int.random(in: 0..<10)
             var newMaxSize: Int? = nil
@@ -503,19 +506,18 @@ public class OperationMutator: BaseInstructionMutator {
             // TODO: change table size?
             newOp = op
         case .wasmDefineMemory(let op):
-            // TODO(evih): Implement shared memories.
-            let isMemory64 = op.wasmMemory.wasmMemoryType!.isMemory64
-            // Making the memory empty will make all loads and stores OOB, so do it rarely.
-            let newMinPages = probability(0.005) ? 0 : Int.random(in: 1..<10)
+            let memType = op.wasmMemory.wasmMemoryType!
+            let isShared = memType.isShared
+            let isMemory64 = memType.isMemory64
+            let newMinPages = Int.random(in: 0..<10)
+            let maxPagesLimit = WasmConstants.specMaxWasmMemPages(isMemory64: isMemory64)
             let newMaxPages =
-                probability(0.5)
-                ? nil
-                : Int.random(
-                    in: isMemory64
-                        ? newMinPages...WasmConstants.specMaxWasmMem64Pages
-                        : newMinPages...WasmConstants.specMaxWasmMem32Pages)
+                !isShared && probability(0.5)
+                ? nil : Int.random(in: newMinPages...maxPagesLimit)
             newOp = WasmDefineMemory(
-                limits: Limits(min: newMinPages, max: newMaxPages), isMemory64: isMemory64)
+                limits: Limits(min: newMinPages, max: newMaxPages),
+                isShared: isShared,
+                isMemory64: isMemory64)
         case .wasmDefineDataSegment(_):
             newOp = WasmDefineDataSegment(segment: b.randomBytes())
         case .wasmMemoryLoad(let op):
@@ -523,21 +525,21 @@ public class OperationMutator: BaseInstructionMutator {
                 from: WasmMemoryLoadType.allCases.filter({
                     $0.numberType() == op.loadType.numberType()
                 }))
-            let newStaticOffset = b.randomInt()
+            let newStaticOffset = randomWasmMemoryOffset(for: instr, b)
             newOp = WasmMemoryLoad(loadType: newLoadType, staticOffset: newStaticOffset)
         case .wasmMemoryStore(let op):
             let newStoreType = chooseUniform(
                 from: WasmMemoryStoreType.allCases.filter({
                     $0.numberType() == op.storeType.numberType()
                 }))
-            let newStaticOffset = b.randomInt()
+            let newStaticOffset = randomWasmMemoryOffset(for: instr, b)
             newOp = WasmMemoryStore(storeType: newStoreType, staticOffset: newStaticOffset)
         case .wasmAtomicLoad(let op):
             let newLoadType = chooseUniform(
                 from: WasmAtomicLoadType.allCases.filter({
                     $0.numberType() == op.loadType.numberType()
                 }))
-            let newStaticOffset = b.randomInt()
+            let newStaticOffset = randomWasmMemoryOffset(for: instr, b)
             let newOrdering = chooseUniform(from: WasmMemoryOrdering.allCases)
             newOp = WasmAtomicLoad(
                 loadType: newLoadType,
@@ -549,7 +551,7 @@ public class OperationMutator: BaseInstructionMutator {
                 from: WasmAtomicStoreType.allCases.filter({
                     $0.numberType() == op.storeType.numberType()
                 }))
-            let newStaticOffset = b.randomInt()
+            let newStaticOffset = randomWasmMemoryOffset(for: instr, b)
             let newOrdering = chooseUniform(from: WasmMemoryOrdering.allCases)
             newOp = WasmAtomicStore(
                 storeType: newStoreType,
@@ -559,21 +561,31 @@ public class OperationMutator: BaseInstructionMutator {
         case .wasmAtomicRMW(let op):
             let newOpType = chooseUniform(
                 from: WasmAtomicRMWType.allCases.filter({ $0.type() == op.op.type() }))
-            let newOffset = b.randomInt()
+            let newOffset = randomWasmMemoryOffset(for: instr, b)
             let newOrdering = chooseUniform(from: WasmMemoryOrdering.allCases)
             newOp = WasmAtomicRMW(op: newOpType, offset: newOffset, ordering: newOrdering)
         case .wasmAtomicCmpxchg(let op):
             let newOpType = chooseUniform(
                 from: WasmAtomicCmpxchgType.allCases.filter({ $0.type() == op.op.type() }))
-            let newOffset = b.randomInt()
+            let newOffset = randomWasmMemoryOffset(for: instr, b)
             let newOrdering = chooseUniform(from: WasmMemoryOrdering.allCases)
             newOp = WasmAtomicCmpxchg(op: newOpType, offset: newOffset, ordering: newOrdering)
         case .constSimd128(_):
             newOp = ConstSimd128(
                 value: (0..<16).map { _ in UInt8.random(in: UInt8.min...UInt8.max) })
+        case .wasmSimdShuffle(let op):
+            if probability(0.5) {
+                // Mutate a single lane to preserve most of an existing structured shuffle mask.
+                var newValue = op.value
+                newValue[Int.random(in: 0..<16)] = UInt8.random(in: 0..<32)
+                newOp = WasmSimdShuffle(value: newValue)
+            } else {
+                // Replace the entire shuffle mask with a newly generated one.
+                newOp = WasmSimdShuffle(value: WasmSimdShuffle.randomLaneMask())
+            }
         case .wasmSimd128IntegerUnOp(let op):
             let shape = chooseUniform(from: WasmSimd128Shape.allCases.filter { !$0.isFloat() })
-            // We can't convert between i32-producing operations (all_true, bitmask) and
+            // We can't convert between i32-producing operations (all_true, any_true, bitmask) and
             // v128-producing operations.
             let unOpKind = chooseUniform(
                 from: WasmSimd128IntegerUnOpKind.allCases.filter {
@@ -630,28 +642,19 @@ public class OperationMutator: BaseInstructionMutator {
                 kind: op.kind, lane: Int.random(in: 0..<op.kind.laneCount()))
         case .wasmSimdStoreLane(_):
             let kind = chooseUniform(from: WasmSimdStoreLane.Kind.allCases)
-            let staticOffset =
-                probability(0.8)
-                ? Int64.random(in: -256...256)
-                : Int64.random(in: Int64.min...Int64.max)  // most likely out of bounds
+            let staticOffset = randomWasmMemoryOffset(for: instr, b)
             newOp = WasmSimdStoreLane(
                 kind: kind, staticOffset: staticOffset,
                 lane: Int.random(in: 0..<kind.laneCount()))
         case .wasmSimdLoadLane(_):
             let kind = chooseUniform(from: WasmSimdLoadLane.Kind.allCases)
-            let staticOffset =
-                probability(0.8)
-                ? Int64.random(in: -256...256)
-                : Int64.random(in: Int64.min...Int64.max)  // most likely out of bounds
+            let staticOffset = randomWasmMemoryOffset(for: instr, b)
             newOp = WasmSimdLoadLane(
                 kind: kind, staticOffset: staticOffset,
                 lane: Int.random(in: 0..<kind.laneCount()))
         case .wasmSimdLoad(_):
             let kind = chooseUniform(from: WasmSimdLoad.Kind.allCases)
-            let staticOffset =
-                probability(0.8)
-                ? Int64.random(in: -256...256)
-                : Int64.random(in: Int64.min...Int64.max)  // most likely out of bounds
+            let staticOffset = randomWasmMemoryOffset(for: instr, b)
             newOp = WasmSimdLoad(kind: kind, staticOffset: staticOffset)
         case .wasmBranchIf(let op):
             newOp = WasmBranchIf(
@@ -824,6 +827,8 @@ public class OperationMutator: BaseInstructionMutator {
             .throwException(_),
             .beginCodeString(_),
             .endCodeString(_),
+            .beginRealmCodeString(_),
+            .endRealmCodeString(_),
             .beginBlockStatement(_),
             .endBlockStatement(_),
             .blockBreak(_),
@@ -892,6 +897,7 @@ public class OperationMutator: BaseInstructionMutator {
             .wasmJSStringSubstring(_),
             .wasmJSStringEquals(_),
             .wasmJSStringCompare(_),
+            .wasmJSPrototypesConfigureAll(_),
             .wasmDemotef64Tof32(_),
             .wasmPromotef32Tof64(_),
             .wasmReinterpretf32Asi32(_),
@@ -954,12 +960,15 @@ public class OperationMutator: BaseInstructionMutator {
             .wasmDefineAdHocModuleSignatureType(_),
             .wasmDefineForwardOrSelfReference(_),
             .wasmResolveForwardReference(_),
+            .wasmArrayNew(_),
             .wasmArrayNewFixed(_),
             .wasmArrayNewDefault(_),
             .wasmArrayNewData(_),
             .wasmArrayNewElem(_),
             .wasmArrayLen(_),
             .wasmArraySet(_),
+            .wasmArrayInitData(_),
+            .wasmArrayInitElem(_),
             .wasmStructNewDefault(_),
             .wasmStructNewDefaultDesc(_),
             .wasmStructNewDesc(_),
@@ -1371,13 +1380,26 @@ extension OperationMutator {
         in b: ProgramBuilder, fallback: String
     ) -> String {
         guard b.hasVisibleClassDefinition else { return fallback }
-        return b.currentClassDefinition.privateProperties.randomElement() ?? fallback
+        let cls = b.currentClassDefinition
+        return (cls.privateProperties + cls.pendingPrivateProperties).randomElement() ?? fallback
     }
 
     private func selectAvailablePrivateMethod(
         in b: ProgramBuilder, fallback: String
     ) -> String {
         guard b.hasVisibleClassDefinition else { return fallback }
-        return b.currentClassDefinition.privateMethods.randomElement() ?? fallback
+        let cls = b.currentClassDefinition
+        return (cls.privateMethods + cls.pendingPrivateMethods).randomElement() ?? fallback
+    }
+
+    private func randomWasmMemoryOffset(for instr: Instruction, _ b: ProgramBuilder) -> UInt64 {
+        let memType = b.type(of: instr.input(0)).wasmMemoryType
+        let maxPages = memType.map { $0.limits.max ?? $0.limits.min } ?? 0
+        let maxMemSize = Int64(maxPages) * Int64(WasmConstants.specWasmMemPageSize)
+        if maxMemSize > 0 && probability(0.9) {
+            return UInt64(b.randomNonNegativeIndex(upTo: maxMemSize - 1))
+        }
+        let maxOffset = (memType?.isMemory64 ?? false) ? Int64.max : Int64(UInt32.max)
+        return UInt64(b.randomNonNegativeIndex(upTo: maxOffset))
     }
 }

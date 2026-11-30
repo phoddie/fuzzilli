@@ -117,6 +117,54 @@ struct WasmGCTests {
         testForOutput(program: jsProg, runner: runner, outputString: "-100,156,42\n-100,65436,42\n")
     }
 
+    @Test func testArrayNew() throws {
+        let runner = JavaScriptExecutor()!
+        let liveTestConfig = Configuration(logLevel: .error, enableInspection: true)
+        let fuzzer = makeMockFuzzer(config: liveTestConfig, environment: JavaScriptEnvironment())
+        let jsProg = fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let typeGroup = b.wasmDefineTypeGroup {
+                let arrayi32 = b.wasmDefineArrayType(elementType: .wasmi32, mutability: true)
+                let arrayOfArrays = b.wasmDefineArrayType(
+                    elementType: .anyIndexRef, mutability: false, indexType: arrayi32)
+                return [arrayi32, arrayOfArrays]
+            }
+
+            let module = b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [] => [.wasmi32, .wasmi32]) {
+                    function, _, _ in
+                    let array1 = function.wasmArrayNew(
+                        arrayType: typeGroup[0], element: function.consti32(42),
+                        size: function.consti32(3))
+                    let array2 = function.wasmArrayNew(
+                        arrayType: typeGroup[1],
+                        element: function.wasmRefNull(typeDef: typeGroup[0]),
+                        size: function.consti32(2))
+                    let sum = function.wasmi32BinOp(
+                        function.wasmArrayGet(array: array1, index: function.consti32(2)),
+                        function.wasmRefIsNull(
+                            function.wasmArrayGet(array: array2, index: function.consti32(1))),
+                        binOpKind: .Add)
+                    let totalLen = function.wasmi32BinOp(
+                        function.wasmArrayLen(array1),
+                        function.wasmArrayLen(array2),
+                        binOpKind: .Add)
+                    return [sum, totalLen]
+                }
+            }
+
+            let exports = module.loadExports()
+            let outputFunc = b.createNamedVariable(forBuiltin: "output")
+            let wasmOut = b.callMethod(module.getExportedMethod(at: 0), on: exports, withArgs: [])
+            b.callFunction(outputFunc, withArgs: [b.callMethod("toString", on: wasmOut)])
+
+            let prog = b.finalize()
+            return fuzzer.lifter.lift(prog)
+        }
+        testForOutput(program: jsProg, runner: runner, outputString: "43,5\n")
+    }
+
     @Test func testArrayNewDefault() throws {
         let runner = JavaScriptExecutor()!
         let liveTestConfig = Configuration(logLevel: .error, enableInspection: true)
@@ -247,6 +295,101 @@ struct WasmGCTests {
             return fuzzer.lifter.lift(prog)
         }
         testForOutput(program: jsProg, runner: runner, outputString: "20\n")
+    }
+
+    @Test func testArrayInitData() throws {
+        let runner = JavaScriptExecutor()!
+        let liveTestConfig = Configuration(logLevel: .error, enableInspection: true)
+        let fuzzer = makeMockFuzzer(config: liveTestConfig, environment: JavaScriptEnvironment())
+        let jsProg = fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let arrayType = b.wasmDefineTypeGroup {
+                return [b.wasmDefineArrayType(elementType: .wasmi32, mutability: true)]
+            }[0]
+
+            let module = b.buildWasmModule { wasmModule in
+                let dataSegment = wasmModule.addDataSegment(
+                    segment: [10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0])
+                wasmModule.addWasmFunction(with: [] => [.wasmi32]) { function, _, _ in
+                    let array = function.wasmArrayNewDefault(
+                        arrayType: arrayType, size: function.consti32(4))
+                    function.wasmArrayInitData(
+                        array: array, arrayIndex: function.consti32(1),
+                        dataSegment: dataSegment, dataOffset: function.consti32(4),
+                        size: function.consti32(2))
+                    let elem1 = function.wasmArrayGet(array: array, index: function.consti32(1))
+                    let elem2 = function.wasmArrayGet(array: array, index: function.consti32(2))
+                    return [function.wasmi32BinOp(elem1, elem2, binOpKind: .Add)]
+                }
+            }
+
+            let exports = module.loadExports()
+            let outputFunc = b.createNamedVariable(forBuiltin: "output")
+            let wasmOut = b.callMethod(module.getExportedMethod(at: 0), on: exports, withArgs: [])
+            b.callFunction(outputFunc, withArgs: [b.callMethod("toString", on: wasmOut)])
+
+            let prog = b.finalize()
+            return fuzzer.lifter.lift(prog)
+        }
+        testForOutput(program: jsProg, runner: runner, outputString: "50\n")
+    }
+
+    @Test func testArrayInitElem() throws {
+        let runner = JavaScriptExecutor()!
+        let liveTestConfig = Configuration(logLevel: .error, enableInspection: true)
+        let fuzzer = makeMockFuzzer(config: liveTestConfig, environment: JavaScriptEnvironment())
+        let jsProg = fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let typeGroup = b.wasmDefineTypeGroup {
+                let sigType = b.wasmDefineSignatureType(
+                    signature: [] => [.wasmi32], indexTypes: [])
+                let arrayFuncRef = b.wasmDefineArrayType(
+                    elementType: .wasmFuncRef(), mutability: true)
+                return [sigType, arrayFuncRef]
+            }
+            let sigType = typeGroup[0]
+            let arrayType = typeGroup[1]
+
+            let module = b.buildWasmModule { wasmModule in
+                let f0 = wasmModule.addWasmFunction(signature: sigType) { function, _, _ in
+                    return [function.consti32(10)]
+                }
+                let f1 = wasmModule.addWasmFunction(signature: sigType) { function, _, _ in
+                    return [function.consti32(20)]
+                }
+                let f2 = wasmModule.addWasmFunction(signature: sigType) { function, _, _ in
+                    return [function.consti32(30)]
+                }
+                let elementSegment = wasmModule.addElementSegment(elements: [f0, f1, f2])
+                wasmModule.addWasmFunction(signature: sigType) { function, _, _ in
+                    let array = function.wasmArrayNewDefault(
+                        arrayType: arrayType, size: function.consti32(4))
+                    function.wasmArrayInitElem(
+                        array: array, arrayIndex: function.consti32(2),
+                        elementSegment: elementSegment, elementOffset: function.consti32(1),
+                        size: function.consti32(2))
+                    let callElement = { (index: Int32) -> Variable in
+                        let elem = function.wasmArrayGet(
+                            array: array, index: function.consti32(index))
+                        let funcRef = function.wasmRefCast(
+                            elem, refType: .wasmRef(.Index(), nullability: false), typeDef: sigType)
+                        return function.wasmCallRef(functionRef: funcRef, functionArgs: [])[0]
+                    }
+                    return [function.wasmi32BinOp(callElement(2), callElement(3), binOpKind: .Add)]
+                }
+            }
+
+            let exports = module.loadExports()
+            let outputFunc = b.createNamedVariable(forBuiltin: "output")
+            let wasmOut = b.callMethod(module.getExportedMethod(at: 3), on: exports, withArgs: [])
+            b.callFunction(outputFunc, withArgs: [b.callMethod("toString", on: wasmOut)])
+
+            let prog = b.finalize()
+            return fuzzer.lifter.lift(prog)
+        }
+        testForOutput(program: jsProg, runner: runner, outputString: "50\n")
     }
 
     @Test func testArrayLen() throws {

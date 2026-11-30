@@ -46,12 +46,12 @@ struct WasmTableTests {
             let exports = module.loadExports()
             let outputFunc = b.createNamedVariable(forBuiltin: "output")
 
-            let w0 = b.getProperty("w0", of: exports)
-            let r0 = b.callFunction(w0)
+            let wf0 = b.getProperty("wf0", of: exports)
+            let r0 = b.callFunction(wf0)
             b.callFunction(outputFunc, withArgs: [r0])
 
-            let w1 = b.getProperty("w1", of: exports)
-            let r1 = b.callFunction(w1)
+            let wf1 = b.getProperty("wf1", of: exports)
+            let r1 = b.callFunction(wf1)
             b.callFunction(outputFunc, withArgs: [b.arrayToStringForTesting(r1)])
         }
 
@@ -158,7 +158,7 @@ struct WasmTableTests {
             let exports = module.loadExports()
             let outputFunc = b.createNamedVariable(forBuiltin: "output")
 
-            let w2 = b.getProperty("w2", of: exports)
+            let w2 = b.getProperty("wf2", of: exports)
             let res = b.callFunction(w2)
             b.callFunction(outputFunc, withArgs: [res])
         }
@@ -197,11 +197,48 @@ struct WasmTableTests {
             let exports = module.loadExports()
             let outputFunc = b.createNamedVariable(forBuiltin: "output")
 
-            let w0 = b.getProperty("w0", of: exports)
+            let w0 = b.getProperty("wf0", of: exports)
             let res = b.callFunction(w0, withArgs: [b.loadInt(42)])
             b.callFunction(outputFunc, withArgs: [b.arrayToStringForTesting(res)])
         }
 
         testForOutput(program: js, runner: runner, outputString: expectedOutput)
+    }
+
+    // A JS function in a table has to refer to the import of the function with the signature of the
+    // table entry, even if the module also imports the function with another signature.
+    @Test func testTableEntryOfJSFunctionImportedWithMultipleSignatures() throws {
+        let runner = JavaScriptExecutor()!
+
+        let js = buildAndLiftProgram { b in
+            let jsFunction = b.buildPlainFunction(with: .parameters(n: 1)) { _ in
+                b.doReturn(b.loadInt(42))
+            }
+            let module = b.buildWasmModule { wasmModule in
+                // This imports the function with the signature [i32] => [].
+                wasmModule.addWasmFunction(with: [] => []) { f, _, _ in
+                    f.wasmJsCall(
+                        function: jsFunction, withArgs: [f.consti32(1)],
+                        withWasmSignature: [.wasmi32] => [])
+                    return []
+                }
+                // This imports the function again with the signature [] => [i32].
+                let signature = wasmModule.wasmDefineAdHocSignatureType(signature: [] => [.wasmi32])
+                let table = wasmModule.addTable(
+                    elementType: .wasmFuncRef(), minSize: 1,
+                    definedSignatures: [jsFunction, signature], isTable64: false)
+                wasmModule.addWasmFunction(with: [] => [.wasmi32]) { f, _, _ in
+                    f.wasmCallIndirect(
+                        signatureDef: signature, table: table, functionArgs: [],
+                        tableIndex: f.consti32(0))
+                }
+            }
+            let exports = module.loadExports()
+            let outputFunc = b.createNamedVariable(forBuiltin: "output")
+            b.callFunction(
+                outputFunc, withArgs: [b.callMethod(module.getExportedMethod(at: 1), on: exports)])
+        }
+
+        testForOutput(program: js, runner: runner, outputString: "42\n")
     }
 }

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import Foundation
+import SwiftProtobuf
 
 public class Statistics: Module {
     /// The fuzzer instance this module belongs to.
@@ -39,9 +40,6 @@ public class Statistics: Module {
     /// Since we may easily spent hundreds of executions on a single minimization task, the context window here is larger than the other ones.
     private var minimizationOverheadAvg = MovingAverage(n: 10000)
 
-    /// Current corpus size. Updated when new samples are added to the corpus.
-    private var corpusSize = 0
-
     /// Moving average to keep track of average program size.
     private var programSizeAvg = MovingAverage(n: 1000)
 
@@ -65,13 +63,27 @@ public class Statistics: Module {
     /// The IDs of nodes that are currently inactive.
     private var inactiveNodes = Set<UUID>()
 
+    /// The IDs of connected nodes that haven't sent any statistics yet. They are excluded from the
+    /// global statistics until they do, as their (empty) data would otherwise distort the averages.
+    private var pendingNodes = Set<UUID>()
+
     /// Number of programs received from other instances (including initial synchronization).
     private var instanceImportedProgramsReceived: UInt64 = 0
 
     /// Number of programs from other instances that were accepted into the corpus.
     private var instanceImportedProgramsAccepted: UInt64 = 0
 
-    public init() {}
+    /// Timestamp when the last interesting program was found.
+    private var lastInterestingProgramFound = Date()
+
+    /// Whether the mutator and code generator statistics are logged in regular intervals.
+    private let printsPeriodicStatistics: Bool
+
+    /// Creates the module. If `printsPeriodicStatistics` is false, the mutator and code generator
+    /// statistics aren't logged in regular intervals, e.g. for short-lived instances that don't fuzz.
+    public init(printsPeriodicStatistics: Bool = true) {
+        self.printsPeriodicStatistics = printsPeriodicStatistics
+    }
 
     public static func percentageOrNa(_ percentage: Double?, _ padding: Int) -> String {
         return if let percentage = percentage {
@@ -86,7 +98,10 @@ public class Statistics: Module {
         assert(nodes.count - inactiveNodes.count == ownData.numChildNodes)
 
         // Update local statistics data
+        let corpusSize = fuzzer?.corpus.size ?? 0
+        ownData.corpusSize = UInt64(corpusSize)
         ownData.avgCorpusSize = Double(corpusSize)
+        ownData.lastInterestingSample = -lastInterestingProgramFound.timeIntervalSinceNow
         ownData.avgProgramSize = programSizeAvg.currentValue
         ownData.avgCorpusProgramSize = corpusProgramSizeAvg.currentValue
         ownData.avgExecutionTime = executionTimeAvg.currentValue
@@ -134,6 +149,8 @@ public class Statistics: Module {
 
         // Compute global statistics data
         var data = ownData
+        // Nodes that haven't sent any statistics yet aren't represented in the global statistics.
+        data.numChildNodes -= UInt64(pendingNodes.count)
 
         var contributorStatsByName = Dictionary(
             uniqueKeysWithValues: ownData.contributorStats.map { ($0.name, $0) }
@@ -149,6 +166,7 @@ public class Statistics: Module {
             data.timedOutSamples += node.timedOutSamples
             data.totalExecs += node.totalExecs
             data.aspectIntersectionNilCount += node.aspectIntersectionNilCount
+            data.maybeInterestingSamples += node.maybeInterestingSamples
 
             for stats in node.contributorStats {
                 if var existing = contributorStatsByName[stats.name] {
@@ -170,7 +188,7 @@ public class Statistics: Module {
                 }
             }
 
-            if !inactiveNodes.contains(id) {
+            if !inactiveNodes.contains(id) && !pendingNodes.contains(id) {
                 // Add fields that only have meaning for active nodes
 
                 // For computing averages, we first multiply each average value with the number of nodes over which
@@ -216,6 +234,11 @@ public class Statistics: Module {
                 ? Double(instanceImportedTotalWorkerAccepted)
                     / Double(instanceImportedTotalWorkerReceived) : 1.0
         }
+
+        data.aspectIntersectionNilRate =
+            data.maybeInterestingSamples > 0
+            ? Double(data.aspectIntersectionNilCount) / Double(data.maybeInterestingSamples)
+            : 0.0
 
         return data
     }
@@ -264,18 +287,23 @@ public class Statistics: Module {
             let totalTime = now.timeIntervalSince(self.lastExecDate)
             self.lastExecDate = now
 
-            let overhead = 1.0 - (exec.execTime / totalTime)
-            self.fuzzerOverheadAvg.add(overhead)
+            if totalTime > 0 {
+                let overhead = 1.0 - (exec.execTime / totalTime)
+                self.fuzzerOverheadAvg.add(overhead)
+            }
         }
         fuzzer.registerEventListener(for: fuzzer.events.InterestingProgramFound) { ev in
             self.ownData.interestingSamples += 1
             self.ownData.coverage = fuzzer.evaluator.currentScore
             self.corpusProgramSizeAvg.add(ev.program.size)
-            self.corpusSize = fuzzer.corpus.size
+            self.lastInterestingProgramFound = Date()
         }
         fuzzer.registerEventListener(for: fuzzer.events.ProgramGenerated) { program in
             self.ownData.totalSamples += 1
             self.programSizeAvg.add(program.size)
+        }
+        fuzzer.registerEventListener(for: fuzzer.events.MaybeInterestingProgramFound) { _ in
+            self.ownData.maybeInterestingSamples += 1
         }
         fuzzer.registerEventListener(for: fuzzer.events.AspectIntersectionNil) { _ in
             self.ownData.aspectIntersectionNilCount += 1
@@ -297,10 +325,12 @@ public class Statistics: Module {
             self.ownData.numChildNodes += 1
             self.nodes[id] = Fuzzilli_Protobuf_Statistics()
             self.inactiveNodes.remove(id)
+            self.pendingNodes.insert(id)
         }
         fuzzer.registerEventListener(for: fuzzer.events.ChildNodeDisconnected) { id in
             self.ownData.numChildNodes -= 1
             self.inactiveNodes.insert(id)
+            self.pendingNodes.remove(id)
         }
         fuzzer.timers.scheduleTask(every: 30 * Seconds) {
             let now = Date()
@@ -318,10 +348,16 @@ public class Statistics: Module {
         }
 
         // Also schedule timers to print internal statistics in regular intervals.
+        guard printsPeriodicStatistics else { return }
         if fuzzer.config.logLevel.isAtLeast(.info) {
             fuzzer.timers.scheduleTask(every: 15 * Minutes) {
-                self.logger.info("Mutator Statistics:")
                 let globalStats = self.compute()
+                if fuzzer.config.machineReadableStats {
+                    for json in Self.machineReadableMutatorStats(globalStats, of: fuzzer) {
+                        self.logger.info(json)
+                    }
+                }
+                self.logger.info("Mutator Statistics:")
                 let statsByName = Dictionary(
                     uniqueKeysWithValues: globalStats.contributorStats.map { ($0.name, $0) }
                 )
@@ -394,10 +430,134 @@ public class Statistics: Module {
     /// Import statistics data from a child node.
     public func importData(_ stats: Fuzzilli_Protobuf_Statistics, from child: UUID) {
         nodes[child] = stats
+        pendingNodes.remove(child)
+    }
+
+    public static func machineReadableFuzzerStats(
+        _ stats: Fuzzilli_Protobuf_Statistics,
+        of fuzzer: Fuzzer,
+        state: String
+    ) -> String? {
+        var fuzzerStats = stats
+        fuzzerStats.contributorStats.removeAll()
+        return encodeMachineReadableProtobufStatsJSON(
+            fuzzerStats,
+            kind: "fuzzer",
+            tag: fuzzer.config.tag,
+            uptime: fuzzer.uptime(),
+            state: state
+        )
+    }
+
+    public static func machineReadableMutatorStats(
+        _ globalStats: Fuzzilli_Protobuf_Statistics,
+        of fuzzer: Fuzzer
+    ) -> [String] {
+        let statsByName = Dictionary(
+            uniqueKeysWithValues: globalStats.contributorStats.map { ($0.name, $0) }
+        )
+        let uptime = fuzzer.uptime()
+        return fuzzer.mutators.compactMap { mutator in
+            var stats = statsByName[mutator.name] ?? Fuzzilli_Protobuf_Statistics.ContributorStats()
+            stats.name = ""
+            return encodeMachineReadableProtobufStatsJSON(
+                stats,
+                kind: "mutator",
+                tag: fuzzer.config.tag,
+                uptime: uptime,
+                mutator: mutator.name,
+                loggerLabel: "Statistics"
+            )
+        }
     }
 }
 
+/// Maximum formatted stdout line length (in UTF-8 bytes) for machine-readable statistics lines.
+/// Exceeding 10,000 bytes would cause downstream log pipelines (e.g. `fold -w 10000`) to split
+/// JSON records across multiple lines.
+public let maxMachineReadableStatsLineLength = 10_000
+
+private func checkMachineReadableStatsLineLength(
+    _ json: String,
+    loggerLabel: String? = nil,
+    maxLineLength: Int = maxMachineReadableStatsLineLength,
+    onOverflow: ((String) -> Void)? = nil
+) -> String? {
+    // TerminalUI wraps main-instance Logger output as "\u{001B}[0;XXm[Label] <msg>\u{001B}[0;0m" (16 + label bytes).
+    let wrapperBytes = loggerLabel.map { 16 + $0.utf8.count } ?? 0
+    let formattedLength = json.utf8.count + wrapperBytes
+    if formattedLength > maxLineLength {
+        let msg =
+            "Machine-readable statistics line length (\(formattedLength) bytes) exceeds limit of \(maxLineLength) bytes"
+        if let onOverflow {
+            onOverflow(msg)
+            return nil
+        }
+        fatalError(msg)
+    }
+    return json
+}
+
+private func encodeJSON<T: Encodable>(_ value: T) -> String? {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    guard let data = try? encoder.encode(value) else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+
+func encodeMachineReadableStatsJSON<T: Encodable>(
+    _ value: T,
+    loggerLabel: String? = nil,
+    maxLineLength: Int = maxMachineReadableStatsLineLength,
+    onOverflow: ((String) -> Void)? = nil
+) -> String? {
+    guard let json = encodeJSON(value) else { return nil }
+    return checkMachineReadableStatsLineLength(
+        json, loggerLabel: loggerLabel, maxLineLength: maxLineLength, onOverflow: onOverflow)
+}
+
+private struct MachineReadableStatsHeader: Encodable {
+    let fuzzilliStats: String
+    let mutator: String?
+    let state: String?
+    let tag: String?
+    let uptime: Double
+}
+
+private func encodeMachineReadableProtobufStatsJSON<M: SwiftProtobuf.Message>(
+    _ message: M,
+    kind: String,
+    tag: String?,
+    uptime: Double,
+    state: String? = nil,
+    mutator: String? = nil,
+    loggerLabel: String? = nil
+) -> String? {
+    let header = MachineReadableStatsHeader(
+        fuzzilliStats: kind,
+        mutator: mutator,
+        state: state,
+        tag: tag,
+        uptime: uptime
+    )
+    guard let headerJSON = encodeJSON(header),
+        let statsJSON = try? message.jsonString(
+            options: Fuzzilli_Protobuf_Statistics.jsonEncodingOptions)
+    else {
+        return nil
+    }
+    let json = "\(headerJSON.dropLast()),\"stats\":\(statsJSON)}"
+    return checkMachineReadableStatsLineLength(json, loggerLabel: loggerLabel)
+}
+
 extension Fuzzilli_Protobuf_Statistics {
+    /// Shared SwiftProtobuf JSON encoding options used by both `--exportStatistics` and `--machine-readable-stats`.
+    public static var jsonEncodingOptions: JSONEncodingOptions {
+        var options = JSONEncodingOptions()
+        options.alwaysPrintInt64sAsNumbers = true
+        options.useDeterministicOrdering = true
+        return options
+    }
     /// The ratio of valid samples to produced samples over the entire runtime of the fuzzer.
     public var overallCorrectnessRate: Double {
         return totalSamples != 0 ? Double(validSamples) / Double(totalSamples) : 0

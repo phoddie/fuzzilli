@@ -98,7 +98,6 @@ public let codeGeneratorWeights = [
     "ClassComputedSetterGenerator":             3,
 
 
-    "ObjectWithSpreadGenerator":                2,
     "ArrayWithSpreadGenerator":                 2,
     "TemplateStringGenerator":                  1,
     "ConcatenatedStringGenerator":              2,
@@ -110,7 +109,6 @@ public let codeGeneratorWeights = [
     "AsyncFunctionGenerator":                   3,
     "AsyncArrowFunctionGenerator":              1,
     "AsyncGeneratorFunctionGenerator":          1,
-    "ConstructorGenerator":                     5,
     "SubroutineReturnGenerator":                3,
     "YieldGenerator":                           5,
     "YieldEachGenerator":                       5,
@@ -244,6 +242,7 @@ public let codeGeneratorWeights = [
     "VoidGenerator":                            1,
     "IteratorZipGenerator":                     1,
     "IteratorZipKeyedGenerator":                1,
+    "IteratorChunkingGenerator":                1,
 
     // JS generators for wasm features (e.g. APIs on the WebAssembly global object).
     "WasmGlobalGenerator":                      4,
@@ -253,7 +252,6 @@ public let codeGeneratorWeights = [
     "WasmMemoryToFixedLengthBufferGenerator":   5,
     "WasmMemoryJSGrowGenerator":                5,
     "WasmTagGenerator":                         4,
-    "WasmLegacyTryCatchComplexGenerator":       5,
 
     // For generating bundles
     "BundleScriptGenerator":                    1,
@@ -386,6 +384,7 @@ public let codeGeneratorWeights = [
 
     // Simd Generators
     "ConstSimd128Generator":                    5,
+    "WasmSimdShuffleGenerator":                 5,
     "WasmSimd128IntegerUnOpGenerator":          5,
     "WasmSimd128IntegerBinOpGenerator":         5,
     "WasmSimd128IntegerTernaryOpGenerator":     2,
@@ -420,6 +419,8 @@ public let codeGeneratorWeights = [
     "WasmArrayLengthGenerator":                 5,
     "WasmArrayGetGenerator":                    5,
     "WasmArraySetGenerator":                    5,
+    "WasmArrayInitDataGenerator":               5,
+    "WasmArrayInitElemGenerator":               5,
     "WasmStructNewGenerator":                   5,
     "WasmStructNewDefaultGenerator":            5,
     "WasmStructGetGenerator":                   5,
@@ -442,6 +443,7 @@ public let codeGeneratorWeights = [
 
     // These are only registered if the custom descriptors feature is enabled.
     "WasmCustomDescriptorsStructTypesGenerator":5,
+    "WasmJSInteropConfigureAllArrayTypesGenerator": 5,
     "WasmRefGetDescGenerator":                  5,
     "WasmRefCastDescEqGenerator":               5,
     "WasmBranchOnCastDescEqGenerator":          5,

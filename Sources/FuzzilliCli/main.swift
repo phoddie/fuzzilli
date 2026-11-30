@@ -30,6 +30,9 @@ if args["-h"] != nil || args["--help"] != nil || args.numPositionalArguments != 
             --profile=name               : Select one of several preconfigured profiles.
                                            Available profiles: \(profiles.keys).
             --jobs=n                     : Total number of fuzzing jobs. This will start a main instance and n-1 worker instances.
+            --parallelImport             : Import the corpus (with --resume or --importCorpus) in parallel using n temporary import
+                                           workers before fuzzing starts. The worker instances are started once the import is
+                                           complete. Only supported with the basic corpus.
             --workerDelay=n              : The delay in seconds before starting the worker instances. If not specified, a random
                                            delay between 1 and 10 minutes is used for each worker (default: random), otherwise all workers
                                            are started at the same time.
@@ -43,6 +46,8 @@ if args["-h"] != nil || args["--help"] != nil || args.numPositionalArguments != 
             --timeout=n                  : Timeout in ms after which to interrupt execution of programs (default depends
                                            on the profile). Or provide an interval like --timeout=200,400. The actual
                                            timeout in this interval will be determined by the start-up tests.
+            --fixedMinimizationTimeout   : Give minimization candidates a fixed timeout (twice the timeout above) instead
+                                           of one derived from the parent's execution time.
             --minMutationsPerSample=n    : Discard samples from the corpus only after they have been mutated at least this many times (default: 25).
             --minCorpusSize=n            : Keep at least this many samples in the corpus regardless of the number of times
                                            they have been mutated (default: 1000).
@@ -57,6 +62,8 @@ if args["-h"] != nil || args["--help"] != nil || args.numPositionalArguments != 
             --rareEdgeLimit=n            : Maximum number of corpus seeds that can hit an edge before it is no longer considered rare (default: 8).
             --rarity-splicing-pool-size=n : Number of random non-zero-energy seeds sampled when selecting a program for splicing in the Rarity Corpus (default: 3).
             --rarity-splicing-age-increment=x : Age increment added to a seed each time it is selected as a splicing donor in the Rarity Corpus (default: 0.2).
+            --rarityMaxSeeds=n           : Size of the Rarity Corpus seed table, allocated at startup. When the table is full, adding a seed first
+                                           evicts the seeds with zero energy, then if needed the seed with the lowest energy (default: unlimited).
             --consecutiveMutations=n     : Perform this many consecutive mutations on each sample (default: 5).
             --corpusGenerationIterations=n : Switch from corpus generation to the main fuzzing phase after this many
                                            iterations without finding a new interesting sample (default: 100).
@@ -76,6 +83,8 @@ if args["-h"] != nil || args["--help"] != nil || args.numPositionalArguments != 
                                            determinism check, import, ...) summed over all instances of this process. With
                                            --corpus=rarity, also log how often a program picked for mutation was picked by another
                                            instance shortly before. Logged every 10 minutes and on shutdown.
+            --machine-readable-stats     : Emit single-line JSON objects immediately before each statistics block for
+                                           machine parsing.
             --shutdownAfterImport        : Terminate the fuzzer after the initial corpus import is complete.
                                            Requires --resume or --importCorpus.
             --importCorpus=path          : Imports an existing corpus of FuzzIL programs to build the initial corpus for fuzzing.
@@ -151,6 +160,7 @@ if profile == nil || profileName == nil {
 }
 
 let numJobs = args.int(for: "--jobs") ?? 1
+let parallelImport = args.has("--parallelImport")
 let workerDelay = args.int(for: "--workerDelay")
 let logLevelName = args["--logLevel"] ?? "info"
 let engineName = args["--engine"] ?? "mutation"
@@ -185,6 +195,7 @@ let rarityExponent = args.double(for: "--rarityExponent") ?? 3.0
 let rareEdgeLimit = args.int(for: "--rareEdgeLimit") ?? 8
 let raritySplicingPoolSize = args.int(for: "--rarity-splicing-pool-size") ?? 3
 let raritySplicingAgeIncrement = args.double(for: "--rarity-splicing-age-increment") ?? 0.2
+let rarityMaxSeeds = args.int(for: "--rarityMaxSeeds")
 let markovDropoutRate = args.double(for: "--markovDropoutRate") ?? 0.10
 let consecutiveMutations = args.int(for: "--consecutiveMutations") ?? 5
 let corpusGenerationIterations = args.int(for: "--corpusGenerationIterations") ?? 100
@@ -193,9 +204,11 @@ var resume = args.has("--resume")
 let overwrite = args.has("--overwrite")
 let staticCorpus = args.has("--staticCorpus")
 let trackConvergencePatterns = args.has("--trackConvergencePatterns")
+let fixedMinimizationTimeout = args.has("--fixedMinimizationTimeout")
 let exportStatistics = args.has("--exportStatistics")
 let statisticsExportInterval = args.uint(for: "--statisticsExportInterval") ?? 10
 let execPurposeStatistics = args.has("--execPurposeStats") ? ExecutionPurposeStatistics() : nil
+let machineReadableStats = args.has("--machine-readable-stats")
 let shutdownAfterImport = args.has("--shutdownAfterImport")
 let corpusImportPath = args["--importCorpus"]
 let corpusImportModeName = args["--corpusImportMode"] ?? "default"
@@ -331,6 +344,12 @@ if corpusName != "rarity" && args.has("--rarity-splicing-pool-size") {
 if corpusName != "rarity" && args.has("--rarity-splicing-age-increment") {
     configError("--rarity-splicing-age-increment is only compatible with the rarity corpus")
 }
+if corpusName != "rarity" && args.has("--rarityMaxSeeds") {
+    configError("--rarityMaxSeeds is only compatible with the rarity corpus")
+}
+if let rarityMaxSeeds, rarityMaxSeeds < 1 {
+    configError("--rarityMaxSeeds must be at least 1")
+}
 if rareEdgeLimit < 1 || rareEdgeLimit >= Int(UInt8.max) {
     configError("--rareEdgeLimit must be between 1 and \(UInt8.max - 1)")
 }
@@ -424,6 +443,15 @@ if args.has("--bindTo") && !isNetworkParentNode {
 }
 if args.has("--connectTo") && !isNetworkChildNode {
     configError("--connectTo is only valid for the \"leaf\" and \"intermediate\" instanceType")
+}
+
+// The parallel import merges the states of the import workers, which is currently only supported
+// for the basic corpus, and is scoped to in-process instances.
+if parallelImport && corpusName != "basic" {
+    configError("--parallelImport currently only supports --corpus=basic")
+}
+if parallelImport && (isNetworkParentNode || isNetworkChildNode) {
+    configError("--parallelImport is not supported for distributed (network) fuzzing")
 }
 
 func parseAddress(_ argName: String) -> (String, UInt16) {
@@ -555,8 +583,13 @@ func loadCorpus(from dirPath: String) -> [Program] {
 // When using multiple jobs, all Fuzzilli instances should use the same arguments for the JS shell, even if
 // argument randomization is enabled. This way, their corpora are "compatible" and crashes that require
 // (a subset of) the randomly chosen flags can be reproduced on the main instance.
+let processArgsConfig = ProcessArgsConfig(
+    randomize: argumentRandomization,
+    isWasmEnabled: enableWasm,
+    enableCustomDescriptors: enableCustomDescriptors
+)
 let jsShellArguments =
-    profile.processArgs(argumentRandomization)
+    profile.processArgs(processArgsConfig)
     + additionalArguments.split(separator: ",").map(String.init)
 logger.info("Using the following arguments for the target engine: \(jsShellArguments)")
 
@@ -642,7 +675,7 @@ func makeFuzzer(with configuration: Configuration) -> Fuzzer {
         // For the same reason, we also use a relatively larger iterationsPerEngine value, so that
         // the MutationEngine can already find most "low-hanging fruits" in its first run.
         engine = MultiEngine(
-            engines: engines, initialActive: mutationEngine, iterationsPerEngine: 10000)
+            engines: engines, initialActive: mutationEngine, iterationsPerEngine: 1000)
     default:
         engine = MutationEngine(numConsecutiveMutations: consecutiveMutations)
     }
@@ -730,7 +763,8 @@ func makeFuzzer(with configuration: Configuration) -> Fuzzer {
             rarityExponent: rarityExponent, rareEdgeLimit: rareEdgeLimit,
             splicingPoolSize: raritySplicingPoolSize,
             splicingAgeIncrement: raritySplicingAgeIncrement,
-            covEvaluator: evaluator as ProgramCoverageEvaluator)
+            covEvaluator: evaluator as ProgramCoverageEvaluator,
+            maxSeeds: rarityMaxSeeds)
     default:
         logger.fatal("Invalid corpus name provided")
     }
@@ -758,6 +792,7 @@ func makeFuzzer(with configuration: Configuration) -> Fuzzer {
 let mainConfig = Configuration(
     arguments: CommandLine.arguments,
     timeout: timeout.maxTimeout(),
+    fixedMinimizationTimeout: fixedMinimizationTimeout,
     logLevel: logLevel,
     startupTests: profile.startupTests,
     enableDiagnostics: diagnostics,
@@ -773,7 +808,8 @@ let mainConfig = Configuration(
     instanceId: 0,
     dumplingEnabled: profile.isDifferential,
     enableCustomDescriptors: enableCustomDescriptors,
-    trackConvergencePatterns: trackConvergencePatterns)
+    trackConvergencePatterns: trackConvergencePatterns,
+    machineReadableStats: machineReadableStats)
 
 let fuzzer = makeFuzzer(with: mainConfig)
 
@@ -979,17 +1015,27 @@ fuzzer.sync {
     // Initialize the fuzzer, and run startup tests
     fuzzer.initialize()
     timeout = fuzzer.runStartupTests(with: timeout)
-
-    // Start the main fuzzing job.
-    fuzzer.start(runUntil: exitCondition)
 }
 
-for i in 1..<numJobs {
-    // Add thread worker instances if requested
-    // Worker instances use a slightly different configuration, mostly just a lower log level.
-    let workerConfig = Configuration(
+/// Adds the worker modules, registers the worker with the main instance and initializes it.
+/// Must be called on the worker's dispatch queue.
+func initializeWorker(_ worker: Fuzzer) {
+    worker.addModule(Statistics())
+    if let execPurposeStatistics {
+        worker.addModule(ExecutionPurposeStatistics(addingTo: execPurposeStatistics))
+    }
+    worker.addModule(ThreadChild(for: worker, parent: fuzzer))
+    worker.initialize()
+}
+
+/// Returns the configuration of the worker instance with the given id.
+/// Worker instances use a slightly different configuration, mostly just a lower log level.
+/// Must only be called after the startup tests of the main instance, which can determine the timeout.
+func makeWorkerConfig(instanceId: Int) -> Configuration {
+    return Configuration(
         arguments: CommandLine.arguments,
         timeout: timeout.maxTimeout(),
+        fixedMinimizationTimeout: fixedMinimizationTimeout,
         logLevel: .warning,
         startupTests: profile.startupTests,
         enableDiagnostics: false,
@@ -1002,50 +1048,92 @@ for i in 1..<numJobs {
         storagePath: storagePath,
         corpusGenerationIterations: corpusGenerationIterations,
         forDifferentialFuzzing: forDifferentialFuzzing,
-        instanceId: i,
+        instanceId: instanceId,
         dumplingEnabled: profile.isDifferential,
         enableCustomDescriptors: enableCustomDescriptors,
-        trackConvergencePatterns: trackConvergencePatterns)
+        trackConvergencePatterns: trackConvergencePatterns,
+        machineReadableStats: false)
+}
 
-    let worker = makeFuzzer(with: workerConfig)
-    workers.append(worker)
+/// Creates the worker instances and starts them, after a delay if requested.
+func startWorkers(withDelay: Bool = true) {
+    for i in 1..<numJobs {
+        // Add thread worker instances if requested
+        let worker = makeFuzzer(with: makeWorkerConfig(instanceId: i))
+        workers.append(worker)
 
-    // Add each worker to the shutdownGroup. When they shutdown, they leave the group making it easy
-    // for the main process to wait for the "final" process-wide shutdown until all workers have
-    // shut down gracefully.
+        // Add each worker to the shutdownGroup. When they shutdown, they leave the group making it easy
+        // for the main process to wait for the "final" process-wide shutdown until all workers have
+        // shut down gracefully.
+        shutdownGroup.enter()
+        worker.sync {
+            worker.registerEventListener(for: worker.events.ShutdownComplete) { _ in
+                shutdownGroup.leave()
+            }
+        }
+
+        // Wait some time between starting workers to reduce the load on the main instance.
+        // If we start the workers right away, they will all very quickly find new coverage
+        // and send lots of (probably redundant) programs to the main instance.
+        let minDelay: Double
+        let maxDelay: Double
+        if !withDelay {
+            minDelay = 0
+            maxDelay = 0
+        } else if let delay = workerDelay {
+            minDelay = Double(delay) * Seconds
+            maxDelay = Double(delay) * Seconds
+        } else {
+            minDelay = 1 * Minutes
+            maxDelay = 10 * Minutes
+        }
+        let delay = Double.random(in: minDelay...maxDelay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            worker.async {
+                guard !worker.isStopped else { return }
+                initializeWorker(worker)
+                worker.start()
+            }
+        }
+    }
+}
+
+/// Creates a temporary import worker for a parallel corpus import.
+func makeImportWorker(instanceId: Int) -> Fuzzer {
+    let worker = makeFuzzer(with: makeWorkerConfig(instanceId: instanceId))
+    // Like the regular workers, the import workers are part of the shutdownGroup, so that the
+    // process only exits once they have shut down.
     shutdownGroup.enter()
     worker.sync {
         worker.registerEventListener(for: worker.events.ShutdownComplete) { _ in
             shutdownGroup.leave()
         }
     }
+    return worker
+}
 
-    // Wait some time between starting workers to reduce the load on the main instance.
-    // If we start the workers right away, they will all very quickly find new coverage
-    // and send lots of (probably redundant) programs to the main instance.
-    let minDelay: Double
-    let maxDelay: Double
-    if let delay = workerDelay {
-        minDelay = Double(delay) * Seconds
-        maxDelay = Double(delay) * Seconds
-    } else {
-        minDelay = 1 * Minutes
-        maxDelay = 10 * Minutes
-    }
-    let delay = Double.random(in: minDelay...maxDelay)
-    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-        worker.async {
-            guard !worker.isStopped else { return }
-
-            worker.addModule(Statistics())
-            if let execPurposeStatistics {
-                worker.addModule(ExecutionPurposeStatistics(addingTo: execPurposeStatistics))
-            }
-            worker.addModule(ThreadChild(for: worker, parent: fuzzer))
-            worker.initialize()
-            worker.start()
+// Start the main fuzzing job and the workers.
+var parallelImporter: ParallelCorpusImporter? = nil
+if parallelImport, let importJob = fuzzer.sync(do: { fuzzer.currentImportJob }) {
+    // Import the corpus in parallel with temporary import workers while the main instance is idle.
+    // Afterwards, the main instance starts fuzzing and the workers start right away, as the corpus
+    // is complete at that point. They receive it when they synchronize with the main instance.
+    // During the import, the periodic statistics of the main instance show the import workers as
+    // connected nodes, so e.g. the executions per second are those of the import.
+    parallelImporter = ParallelCorpusImporter(
+        parent: fuzzer, importQueue: importJob.queue, importMode: importJob.importMode,
+        numWorkers: numJobs, makeWorker: makeImportWorker)
+    parallelImporter!.start {
+        fuzzer.start(runUntil: exitCondition)
+        DispatchQueue.main.async {
+            startWorkers(withDelay: false)
         }
     }
+} else {
+    fuzzer.sync {
+        fuzzer.start(runUntil: exitCondition)
+    }
+    startWorkers()
 }
 
 // Start dispatching tasks on the main queue.

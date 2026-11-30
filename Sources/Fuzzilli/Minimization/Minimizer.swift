@@ -36,14 +36,18 @@ public class Minimizer: ComponentBase {
     ///
     /// Minimization will not modify the given program. Instead, it produce a new Program instance.
     /// Once minimization is finished, the passed block will be invoked on the fuzzer's queue with the minimized program.
+    /// If `coverageEvaluator` is given, also passes the coverage of the minimized code to the block, or nil if no reduction was committed.
     func withMinimizedCopy(
         _ program: Program, withAspects aspects: ProgramAspects,
-        parentExecTime: TimeInterval? = nil, block: @escaping (Program) -> Void
+        parentExecTime: TimeInterval? = nil,
+        collectingCoverageOf coverageEvaluator: ProgramCoverageEvaluator? = nil,
+        block: @escaping (Program, CoverageBitmap?) -> Void
     ) {
         minimizationQueue.async {
-            let minimizedCode = self.internalMinimize(
+            let (minimizedCode, coverage) = self.internalMinimize(
                 program, withAspects: aspects, parentExecTime: parentExecTime,
-                performPostprocessing: true, runningSynchronously: false)
+                performPostprocessing: true, runningSynchronously: false,
+                coverageEvaluator: coverageEvaluator)
             self.fuzzer.async {
                 let minimizedProgram: Program
                 if self.fuzzer.config.enableInspection {
@@ -54,7 +58,7 @@ public class Minimizer: ComponentBase {
                     minimizedProgram = Program(
                         code: minimizedCode, contributors: program.contributors)
                 }
-                block(minimizedProgram)
+                block(minimizedProgram, coverage)
             }
         }
     }
@@ -64,7 +68,7 @@ public class Minimizer: ComponentBase {
         _ program: Program, withAspects aspects: ProgramAspects,
         performPostprocessing: Bool = true
     ) -> Program {
-        let minimizedCode = internalMinimize(
+        let (minimizedCode, _) = internalMinimize(
             program, withAspects: aspects,
             performPostprocessing: performPostprocessing, runningSynchronously: true)
         return Program(code: minimizedCode, parent: program, contributors: program.contributors)
@@ -73,11 +77,13 @@ public class Minimizer: ComponentBase {
     private func internalMinimize(
         _ program: Program, withAspects aspects: ProgramAspects,
         parentExecTime: TimeInterval? = nil, performPostprocessing: Bool,
-        runningSynchronously: Bool
-    ) -> Code {
+        runningSynchronously: Bool,
+        coverageEvaluator: ProgramCoverageEvaluator? = nil
+    ) -> (Code, CoverageBitmap?) {
         let helper = MinimizationHelper(
             for: aspects, forCode: program.code, of: fuzzer,
-            runningOnFuzzerQueue: runningSynchronously, parentExecTime: parentExecTime)
+            runningOnFuzzerQueue: runningSynchronously, parentExecTime: parentExecTime,
+            collectCoverageOf: coverageEvaluator)
 
         var iterations = 0
         // Once every reducer has run on the current code without changing it, another pass would only
@@ -85,6 +91,7 @@ public class Minimizer: ComponentBase {
         var reducersSinceLastChange = 0
         fixpoint: while true {
             // Notes on reducer scheduling:
+            //  - BlockReducer's batch pre-pass assumes GenericInstructionReducer ran immediately before it (it heuristically treats surviving simple instructions with no outputs or 0 uses as required).
             //  - The ReplaceReducer should run before the InliningReducer as it changes "special" functions into plain functions, which the inlining reducer inlines.
             //  - The ReassignmentReducer should run right after the InliningReducer as inlining produces new Reassign instructions.
             //  - The VariadicInputReducer should run after the InliningReducer as it may remove function call arguments, causing the parameters to be undefined after inlining.
@@ -135,6 +142,7 @@ public class Minimizer: ComponentBase {
         helper.code.assertIsStaticallyValid()
         assert(!helper.code.contains(where: { $0.isNop }))
 
-        return helper.finalize()
+        let coverage = helper.lastCommittedCoverage
+        return (helper.finalize(), coverage)
     }
 }

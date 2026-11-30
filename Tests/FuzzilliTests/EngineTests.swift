@@ -56,6 +56,95 @@ struct EngineTests {
         }
     }
 
+    @Test
+    func testPostProcessorOnMultiEngine() throws {
+        class MockPostProcessor: FuzzingPostProcessor {
+            var callCount = 0
+            func process(_ program: Program, for fuzzer: Fuzzer) -> Program {
+                callCount += 1
+                return program
+            }
+        }
+        let mockPostProcessor = MockPostProcessor()
+
+        let mutationEngine = MutationEngine(numConsecutiveMutations: 1)
+        let hybridEngine = HybridEngine(numConsecutiveMutations: 1)
+        let engines = WeightedList<FuzzEngine>([
+            (mutationEngine, 1),
+            (hybridEngine, 1),
+        ])
+        let multiEngine = MultiEngine(
+            engines: engines, initialActive: mutationEngine, iterationsPerEngine: 100)
+        multiEngine.registerPostProcessor(mockPostProcessor)
+
+        #expect(multiEngine.postProcessor != nil)
+        #expect(mutationEngine.postProcessor != nil)
+        #expect(hybridEngine.postProcessor != nil)
+
+        let q = DispatchQueue(label: "fuzzerQueue")
+        let fuzzer = makeMockFuzzer(engine: multiEngine, queue: q)
+        fuzzer.sync {
+            #expect(fuzzer.corpusGenerationEngine.postProcessor != nil)
+
+            let b = fuzzer.makeBuilder()
+            b.loadInt(42)
+            fuzzer.corpus.add(b.finalize(), ProgramAspects(outcome: .succeeded))
+
+            #expect(mockPostProcessor.callCount == 0)
+            multiEngine.fuzzOne()
+            #expect(mockPostProcessor.callCount == 1)
+
+            hybridEngine.fuzzOne()
+            #expect(mockPostProcessor.callCount == 3)
+        }
+    }
+
+    @Test
+    func testPostProcessorPreservesContributors() {
+        class RebuildingPostProcessor: FuzzingPostProcessor {
+            func process(_ program: Program, for fuzzer: Fuzzer) throws -> Program {
+                let b = fuzzer.makeBuilder(forMutating: program)
+                b.adopting {
+                    for instr in program.code {
+                        b.adopt(instr)
+                    }
+                }
+                b.loadString("post-processed")
+                return b.finalize()
+            }
+        }
+
+        let engine = MutationEngine(numConsecutiveMutations: 1)
+        engine.registerPostProcessor(RebuildingPostProcessor())
+        let q = DispatchQueue(label: "fuzzerQueue")
+        let fuzzer = makeMockFuzzer(engine: engine, queue: q)
+
+        fuzzer.sync {
+            var generatedPrograms = [Program]()
+            fuzzer.registerEventListener(for: fuzzer.events.ValidProgramFound) { program in
+                generatedPrograms.append(program)
+            }
+
+            let b = fuzzer.makeBuilder()
+            b.buildPrefix()
+            b.build(n: 5, by: .generating)
+            let seed = b.finalize()
+            #expect(!seed.contributors.isEmpty)
+            fuzzer.corpus.add(seed, ProgramAspects(outcome: .succeeded))
+
+            engine.fuzzOne()
+
+            #expect(generatedPrograms.count == 1)
+            let executedProgram = generatedPrograms[0]
+            #expect(!executedProgram.contributors.isEmpty)
+            #expect(
+                executedProgram.contributors.contains(where: { contributor in
+                    fuzzer.mutators.contains(where: { $0 === contributor })
+                }))
+            #expect(executedProgram.contributors.allSatisfy { $0.validSamples >= 1 })
+        }
+    }
+
     // Test that certain usages of "arguments" are rejected by the Dumpling
     // post processor.
     @Test

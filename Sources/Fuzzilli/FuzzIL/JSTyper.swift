@@ -50,6 +50,8 @@ public struct JSTyper: Analyzer {
 
     /// The imports and definitions of the Wasm module that is currently being analyzed.
     private var activeWasmModuleInterface = WasmModuleInterface()
+    /// The interfaces of the analyzed Wasm modules, keyed by the output of their EndWasmModule.
+    private var wasmModuleInterfaces = [Variable: WasmModuleInterface]()
 
     private var seenExports: [(String, Variable)] = []
 
@@ -358,10 +360,16 @@ public struct JSTyper: Analyzer {
         isWithinTypeGroup = false
         dynamicObjectGroupManager = ObjectGroupManager()
         activeWasmModuleInterface = WasmModuleInterface()
+        wasmModuleInterfaces.removeAll()
         assert(activeFunctionDefinitions.isEmpty)
         assert(activePendingBundleModule == nil)
         assert(dynamicObjectGroupManager.isEmpty)
         seenExports = []
+    }
+
+    /// Returns the imports and exports of the Wasm module with the given EndWasmModule output.
+    public func wasmModuleInterface(of module: Variable) -> WasmModuleInterface? {
+        return wasmModuleInterfaces[module]
     }
 
     /// Adds the exports of the given Wasm module to the exports object group of the active module.
@@ -686,16 +694,10 @@ public struct JSTyper: Analyzer {
         }
 
         let currentTypeGroup = typeGroups.last!
-        if currentTypeGroup.count == 1 {
-            if let desc = getTypeDescription(of: currentTypeGroup.first!)
-                as? WasmArrayTypeDescription
-            {
-                if desc.elementType == .wasmPackedI16 && desc.mutability == true
-                    && desc.isFinal == true && desc.concreteHeapSupertype == nil
-                {
-                    desc.isCanonicalWasmPackedI16Array = true
-                }
-            }
+        if currentTypeGroup.count == 1,
+            let desc = getTypeDescription(of: currentTypeGroup.first!) as? WasmArrayTypeDescription
+        {
+            desc.isSingletonGroup = true
         }
 
         selfReferences.removeAll()
@@ -795,6 +797,7 @@ public struct JSTyper: Analyzer {
             addExports(of: activeWasmModuleInterface)
             let instanceType = dynamicObjectGroupManager.finalizeWasmModule()
             setType(of: instr.output, to: instanceType)
+            wasmModuleInterfaces[instr.output] = activeWasmModuleInterface
             activeWasmModuleInterface = WasmModuleInterface()
         case .beginBundleModule(_):
             assert(seenExports.isEmpty)
@@ -908,6 +911,7 @@ public struct JSTyper: Analyzer {
             .wasmReinterpreti64Asf64(_):
             setType(of: instr.output, to: .wasmf64)
         case .constSimd128(_),
+            .wasmSimdShuffle(_),
             .wasmSimd128Compare(_),
             .wasmSimd128IntegerBinOp(_),
             .wasmSimd128IntegerTernaryOp(_),
@@ -1109,7 +1113,8 @@ public struct JSTyper: Analyzer {
             for (output, outputType) in zip(instr.outputs, signature.outputTypes) {
                 setType(of: output, to: outputType)
             }
-        case .wasmArrayNewFixed(_),
+        case .wasmArrayNew(_),
+            .wasmArrayNewFixed(_),
             .wasmArrayNewDefault(_),
             .wasmArrayNewData(_),
             .wasmArrayNewElem(_):
@@ -1127,8 +1132,24 @@ public struct JSTyper: Analyzer {
                 break
             }
             setType(of: instr.output, to: typeDesc.elementType.unpacked())
-        case .wasmArraySet(_):
-            break
+        case .wasmArraySet(_),
+            .wasmArrayInitData(_),
+            .wasmArrayInitElem(_):
+            if !(tryGetTypeDescription(of: instr.input(0)) is WasmArrayTypeDescription) {
+                setType(of: instr.input(0), to: .error)
+            }
+        case .wasmJSPrototypesConfigureAll(_):
+            let expectedElementTypes: [ILType] = [.wasmExternRef(), .wasmFuncRef(), .wasmPackedI8]
+            for (i, expectedElementType) in expectedElementTypes.enumerated() {
+                guard
+                    let arrayDesc = tryGetTypeDescription(of: instr.input(i))
+                        as? WasmArrayTypeDescription,
+                    arrayDesc.isCanonicalMutableArray(of: expectedElementType)
+                else {
+                    setType(of: instr.input(i), to: .error)
+                    continue
+                }
+            }
         case .wasmStructNew(_),
             .wasmStructNewDefault(_),
             .wasmStructNewDesc(_),
@@ -1160,7 +1181,9 @@ public struct JSTyper: Analyzer {
             }
             setType(of: instr.output, to: typeDesc.fields[op.fieldIndex].type.unpacked())
         case .wasmStructSet(_):
-            break
+            if !(tryGetTypeDescription(of: instr.input(0)) is WasmStructTypeDescription) {
+                setType(of: instr.input(0), to: .error)
+            }
         case .wasmRefNull(let op):
             if instr.hasInputs {
                 setReferenceType(
@@ -1595,6 +1618,8 @@ public struct JSTyper: Analyzer {
                 .constructor(inferSubroutineParameterList(of: op, at: instr.index) => .jsAnything))
         case .beginCodeString:
             set(instr.output, .jsString)
+        case .beginRealmCodeString:
+            set(instr.output, .realmCodeString)
         case .beginClassDefinition(let op):
             // The empty object type.
             var superType = ILType.object()
@@ -1715,7 +1740,8 @@ public struct JSTyper: Analyzer {
         case .beginWhileLoopBody,
             .beginForLoop,
             .beginRepeatLoop,
-            .beginCodeString:
+            .beginCodeString,
+            .beginRealmCodeString:
             state.startGroupOfConditionallyExecutingBlocks()
             // Push an empty state representing the case when the loop body (or code string) is not executed at all
             state.enterConditionallyExecutingBlock(typeChanges: &typeChanges)
@@ -1723,7 +1749,8 @@ public struct JSTyper: Analyzer {
             state.enterConditionallyExecutingBlock(typeChanges: &typeChanges)
         case .endWhileLoop,
             .endRepeatLoop,
-            .endCodeString:
+            .endCodeString,
+            .endRealmCodeString:
             state.endGroupOfConditionallyExecutingBlocks(typeChanges: &typeChanges)
         case .beginObjectLiteralMethod,
             .beginObjectLiteralComputedMethod,

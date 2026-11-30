@@ -48,6 +48,10 @@ public struct Configuration {
     /// Timeout in milliseconds after which child processes will be killed.
     public var timeout: UInt32
 
+    /// Whether minimization candidates get a fixed timeout (twice `timeout`) instead of one derived
+    /// from the parent's execution time.
+    public var fixedMinimizationTimeout: Bool
+
     /// Log level to use.
     public let logLevel: LogLevel
 
@@ -77,6 +81,9 @@ public struct Configuration {
 
     /// Whether to track convergence patterns during corpus import.
     public let trackConvergencePatterns: Bool
+
+    /// Whether to emit single-line JSON objects immediately before each statistics block.
+    public let machineReadableStats: Bool
 
     /// Determines if we want to have a static corpus, i.e. we don't add any
     /// programs to the corpus even if they find new coverage.
@@ -118,6 +125,7 @@ public struct Configuration {
     public init(
         arguments: [String] = [],
         timeout: UInt32 = 250,
+        fixedMinimizationTimeout: Bool = false,
         skipStartupTests: Bool = false,
         logLevel: LogLevel = .info,
         startupTests: [(String, ExpectedStartupTestResult)] = [],
@@ -135,10 +143,12 @@ public struct Configuration {
         instanceId: Int = -1,
         dumplingEnabled: Bool = false,
         enableCustomDescriptors: Bool = false,
-        trackConvergencePatterns: Bool = false
+        trackConvergencePatterns: Bool = false,
+        machineReadableStats: Bool = false
     ) {
         self.arguments = arguments
         self.timeout = timeout
+        self.fixedMinimizationTimeout = fixedMinimizationTimeout
         self.logLevel = logLevel
         self.startupTests = startupTests
         self.dropoutRate = dropoutRate
@@ -146,6 +156,7 @@ public struct Configuration {
         // If we have enabledDiagnostics we should also enable inspection.
         self.enableInspection = enableDiagnostics || enableInspection
         self.trackConvergencePatterns = trackConvergencePatterns
+        self.machineReadableStats = machineReadableStats
         self.staticCorpus = staticCorpus
         self.tag = tag
         self.isWasmEnabled = isWasmEnabled

@@ -28,6 +28,9 @@ public let ProgramTemplates = [
 
     WasmProgramTemplate("WasmCodegen50") { b in
         b.buildPrefix()
+        b.wasmDefineTypeGroup {
+            b.build(n: 5)
+        }
         let m = b.buildWasmModule(possiblyWithStartFunction: true) { _ in
             b.build(n: 50)
         }
@@ -40,6 +43,9 @@ public let ProgramTemplates = [
 
     WasmProgramTemplate("WasmCodegen100") { b in
         b.buildPrefix()
+        b.wasmDefineTypeGroup {
+            b.build(n: 5)
+        }
         let m = b.buildWasmModule(possiblyWithStartFunction: true) { _ in
             b.build(n: 100)
         }
@@ -52,6 +58,9 @@ public let ProgramTemplates = [
 
     WasmProgramTemplate("MixedJsAndWasm1") { b in
         b.buildPrefix()
+        b.wasmDefineTypeGroup {
+            b.build(n: 5)
+        }
         b.build(n: 10)
         let m = b.buildWasmModule(possiblyWithStartFunction: true) { _ in
             b.build(n: 30)
@@ -65,6 +74,9 @@ public let ProgramTemplates = [
 
     WasmProgramTemplate("MixedJsAndWasm2") { b in
         b.buildPrefix()
+        b.wasmDefineTypeGroup {
+            b.build(n: 5)
+        }
         b.build(n: 10)
         b.buildWasmModule(possiblyWithStartFunction: true) { _ in
             b.build(n: 20)
@@ -82,6 +94,9 @@ public let ProgramTemplates = [
 
     WasmProgramTemplate("JSPI") { b in
         b.buildPrefix()
+        b.wasmDefineTypeGroup {
+            b.build(n: 5)
+        }
         b.build(n: 20)
 
         var f: Variable? = nil
@@ -149,6 +164,9 @@ public let ProgramTemplates = [
 
     WasmProgramTemplate("ThrowInWasmCatchInJS") { b in
         b.buildPrefix()
+        b.wasmDefineTypeGroup {
+            b.build(n: 5)
+        }
         b.build(n: 10)
 
         // A few tags (wasm exception kinds) to be used later on.
@@ -207,6 +225,9 @@ public let ProgramTemplates = [
 
     WasmProgramTemplate("WasmReturnCalls") { b in
         b.buildPrefix()
+        b.wasmDefineTypeGroup {
+            b.build(n: 5)
+        }
         b.build(n: 10)
 
         let (calleeSig, calleeIndexTypes) = b.randomWasmGcSignature(allowNonNullable: false)
@@ -567,6 +588,9 @@ public let ProgramTemplates = [
 
     WasmProgramTemplate("WasmResizableMemory") { b in
         b.buildPrefix()
+        b.wasmDefineTypeGroup {
+            b.build(n: 5)
+        }
         b.build(n: 50)
 
         // 1. Define a Wasm module with a randomly configured memory and a single exported function.
@@ -623,8 +647,7 @@ public let ProgramTemplates = [
             if probability(0.5),
                 let memory = b.randomVariable(ofType: .object(ofGroup: "WasmMemory"))
             {
-                b.callMethod(
-                    "grow", on: memory, withArgs: [b.loadInt(Int64.random(in: 0...5))], guard: true)
+                b.jsGrowWasmMemory(memory, guard: true)
                 b.build(n: 5)
             }
         }
@@ -632,6 +655,9 @@ public let ProgramTemplates = [
 
     WasmProgramTemplate("WasmMemoryBufferReattachment") { b in
         b.buildPrefix()
+        b.wasmDefineTypeGroup {
+            b.build(n: 5)
+        }
         b.build(n: 15)
 
         let jsMemory = b.createWasmMemory(
@@ -686,9 +712,7 @@ public let ProgramTemplates = [
                 // C. Growth/Resize Event (Mix of JS, Wasm, and RAB APIs)
                 withEqualProbability(
                     {
-                        _ = b.callMethod(
-                            "grow", on: memory, withArgs: [b.loadInt(Int64.random(in: 0...4))],
-                            guard: true)
+                        b.jsGrowWasmMemory(memory, guard: true)
                     },
                     {
                         _ = b.callFunction(wasmGrow, withArgs: [b.loadInt(Int64.random(in: 0...4))])

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 public let v8Profile = Profile(
-    processArgs: { randomize in
-        v8ProcessArgs(randomize: randomize, forSandbox: false)
+    processArgs: { config in
+        v8ProcessArgs(config: config, forSandbox: false)
     },
 
     processArgsReference: nil,
@@ -57,11 +57,16 @@ public let v8Profile = Profile(
 
     additionalCodeGenerators: [
         (ForceJITCompilationThroughLoopGenerator, 5),
-        (ForceTurboFanCompilationGenerator, 5),
-        (ForceMaglevCompilationGenerator, 5),
-        (ForceOsrGenerator, 5),
-        (TurbofanVerifyTypeGenerator, 10),
+        (ForceTurboFanCompilationGenerator, 15),
+        (ForceMaglevCompilationGenerator, 15),
+        (ForceWasmTurboFanCompilationGenerator, 5),
+        (CompileBaselineGenerator, 10),
+        (ForceOsrGenerator, 10),
         (NeverOptimizeFunctionGenerator, 5),
+        (DisableEagerInliningGenerator, 5),
+        (DeoptimizeFunctionGenerator, 5),
+        (DeoptimizeNowGenerator, 5),
+        (SetForceSlowPathGenerator, 5),
 
         (WorkerGenerator, 10),
         (V8GcGenerator, 5),
@@ -73,14 +78,19 @@ public let v8Profile = Profile(
         (WasmStructGenerator, 15),
         (WasmArrayGenerator, 15),
         (SharedObjectGenerator, 5),
-        (PretenureAllocationSiteGenerator, 5),
         (HoleNanGenerator, 5),
         (UndefinedNanGenerator, 5),
+        (UndetectableGenerator, 1),
         (StringShapeGenerator, 5),
         (HeapNumberGenerator, 5),
+        (ArrayBufferDetachGenerator, 5),
         (V8InterceptorObjectGenerator, 5),
         (V8AccessCheckedObjectGenerator, 5),
         (V8SetAccessPolicyGenerator, 5),
+        (RealmEvalGenerator, 5),
+        (RealmGlobalGenerator, 5),
+        (RealmGenerator, 1),
+        (RealmCodeStringGenerator, 1),
     ],
 
     additionalProgramTemplates: WeightedList<ProgramTemplate>([
@@ -97,6 +107,7 @@ public let v8Profile = Profile(
         (WasmTurbofanFuzzer, 1),
         (ProtoAssignSeqOptFuzzer, 1),
         (TurbofanTierUpNonInlinedCallFuzzer, 1),
+        (TurbofanTierUpNotEagerInlinedCallFuzzer, 1),
     ]),
 
     disabledCodeGenerators: [],
@@ -112,13 +123,15 @@ public let v8Profile = Profile(
         "isOneByteString": .function([.plain(.jsString)] => .boolean),
         "createExternalizableString": .function([.plain(.jsString)] => .jsString),
         "createExternalizableTwoByteString": .function([.plain(.jsString)] => .jsString),
+        "Realm": .jsD8Realm,
     ],
 
     additionalObjectGroups: [
         jsD8, jsD8Test, jsD8FastCAPI, gcOptions,
-        jsD8AccessCheckedObject,
+        jsD8AccessCheckedObject, jsD8Realm,
         .jsWorkers, .jsWorkerPrototype,
         .jsWorkerConstructors,
+        jsRealmObject,
     ],
 
     additionalEnumerations: [.gcTypeEnum, .gcExecutionEnum, .jsD8AccessPolicyEnum],

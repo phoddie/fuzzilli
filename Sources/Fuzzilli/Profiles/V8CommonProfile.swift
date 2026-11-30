@@ -47,6 +47,19 @@ extension ILType {
     public static let jsWorkerConstructor =
         constructor([.jsAnything, .object()] => jsWorker)
         + object(ofGroup: "WorkerConstructor", withProperties: ["prototype"])
+
+    // The Realm object (return value of Realm.create etc)
+    public static let jsRealmObject = object(
+        ofGroup: "RealmObject",
+    )
+
+    // The D8 Realm built-in
+    public static let jsD8Realm = object(
+        ofGroup: "D8Realm",
+        // TODO(marja): Add the rest of the methods
+        withProperties: ["shared"],
+        withMethods: ["create", "createAllowCrossRealmAccess", "current", "eval", "global"],
+    )
 }
 
 public let gcOptions = ObjectGroup(
@@ -93,6 +106,24 @@ extension ObjectGroup {
         methods: [:]
     )
 }
+
+public let jsRealmObject = ObjectGroup(
+    name: "RealmObject",
+    instanceType: .jsRealmObject,
+    properties: [:],
+    methods: [:])
+
+public let jsD8Realm = ObjectGroup(
+    name: "D8Realm",
+    instanceType: .jsD8Realm,
+    properties: ["shared": .jsAnything],
+    methods: [
+        "create": [] => .jsRealmObject,
+        "createAllowCrossRealmAccess": [] => .jsRealmObject,
+        "current": [] => .jsRealmObject,
+        "eval": [.plain(.jsRealmObject), .plain(.realmCodeString)] => .jsAnything,
+        "global": [.plain(.jsRealmObject)] => .object(),
+    ])
 
 public let fastCallables: [(group: ILType, method: String)] = [
     (group: .jsD8FastCAPI, method: "throw_no_fallback"),
@@ -143,10 +174,10 @@ public let ForceJITCompilationThroughLoopGenerator = CodeGenerator(
     "ForceJITCompilationThroughLoopGenerator", inputs: .required(.function())
 ) { b, f in
     assert(b.type(of: f).Is(.function()))
-    let arguments = b.randomArguments(forCalling: f)
+    let (arguments, matches) = b.randomArguments(forCallingGuardableFunction: f)
 
     b.buildRepeatLoop(n: 100) { _ in
-        b.callFunction(f, withArgs: arguments)
+        b.callFunction(f, withArgs: arguments, guard: !matches)
     }
 }
 
@@ -199,6 +230,21 @@ public let ForceTurboFanCompilationGenerator = forceCompilationGenerator(
 public let ForceMaglevCompilationGenerator = forceCompilationGenerator(
     "ForceMaglevCompilationGenerator", optimizeName: "OptimizeMaglevOnNextCall")
 
+public let ForceWasmTurboFanCompilationGenerator = CodeGenerator(
+    "ForceWasmTurboFanCompilationGenerator",
+    inputs: .required(.object(ofGroup: "_fuzz_WasmExports0"))
+) { b, exports in
+    guard let methodName = b.type(of: exports).randomMethod() else { return }
+    let f = b.getProperty(methodName, of: exports)
+    let signature = b.type(of: f).signature ?? Signature.forUnknownFunction
+    let guardCalls = probability(0.5)
+    let args1 = b.findOrGenerateArguments(forSignature: signature)
+    b.callFunction(f, withArgs: args1, guard: guardCalls)
+    b.eval("%WasmTierUpFunction(%@)", with: [f])
+    let args2 = probability(0.5) ? args1 : b.findOrGenerateArguments(forSignature: signature)
+    b.callFunction(f, withArgs: args2, guard: guardCalls)
+}
+
 // Create a loop and force OSR in one of the iterations.
 public let ForceOsrGenerator = CodeGenerator(
     "ForceOsrGenerator",
@@ -214,7 +260,9 @@ public let ForceOsrGenerator = CodeGenerator(
                 loopVar, with: b.loadInt(Int64.random(in: 0..<Int64(numIterations))),
                 using: .equal)
             b.buildIf(condition) {
-                if probability(0.8) {
+                if probability(0.2) {
+                    b.eval("%BaselineOsr()")
+                } else if probability(0.8) {
                     b.eval("%OptimizeOsr()")
                 } else {
                     b.eval("%OptimizeOsr(%@)", with: [b.loadInt(1)])
@@ -229,16 +277,48 @@ public let ForceOsrGenerator = CodeGenerator(
         },
     ])
 
-public let TurbofanVerifyTypeGenerator = CodeGenerator("TurbofanVerifyTypeGenerator", inputs: .one)
-{ b, v in
-    b.eval("%VerifyType(%@)", with: [v])
-}
-
 // Marks a function so that V8's optimizing compilers will never optimize it.
 public let NeverOptimizeFunctionGenerator = CodeGenerator(
     "NeverOptimizeFunctionGenerator", inputs: .required(.function())
 ) { b, f in
     b.eval("%NeverOptimizeFunction(%@)", with: [f])
+}
+
+// Marks a function so that V8's optimizing compilers will not eagerly inline it.
+public let DisableEagerInliningGenerator = CodeGenerator(
+    "DisableEagerInliningGenerator", inputs: .required(.function())
+) { b, f in
+    b.eval("%DisableEagerInlining(%@)", with: [f])
+}
+
+// Compiles the given function to Sparkplug baseline code.
+public let CompileBaselineGenerator = CodeGenerator(
+    "CompileBaselineGenerator", inputs: .required(.function())
+) { b, f in
+    b.eval("%CompileBaseline(%@)", with: [f])
+    let (arguments, matches) = b.randomArguments(forCallingGuardableFunction: f)
+    b.callFunction(f, withArgs: arguments, guard: !matches)
+}
+
+// Deoptimizes the given function if it is currently optimized, or aborts its optimization.
+public let DeoptimizeFunctionGenerator = CodeGenerator(
+    "DeoptimizeFunctionGenerator", inputs: .required(.function())
+) { b, f in
+    b.eval("%DeoptimizeFunction(%@)", with: [f])
+    if probability(0.5) {
+        let (arguments, matches) = b.randomArguments(forCallingGuardableFunction: f)
+        b.callFunction(f, withArgs: arguments, guard: !matches)
+    }
+}
+
+// Deoptimizes the currently executing function if it is optimized.
+public let DeoptimizeNowGenerator = CodeGenerator("DeoptimizeNowGenerator") { b in
+    b.eval(probability(0.5) ? "%DeoptimizeNow()" : "%_DeoptimizeNow()")
+}
+
+// Toggles forcing slow paths in builtins and runtime functions.
+public let SetForceSlowPathGenerator = CodeGenerator("SetForceSlowPathGenerator") { b in
+    b.eval(probability(0.5) ? "%SetForceSlowPath(true)" : "%SetForceSlowPath(false)")
 }
 
 public let WorkerGenerator = CodeGenerator("WorkerGenerator") { b in
@@ -285,6 +365,80 @@ public let WorkerGenerator = CodeGenerator("WorkerGenerator") { b in
     b.callMethod("getMessage", on: worker, withArgs: [])
 }
 
+public let RealmGenerator = CodeGenerator("RealmGenerator", produces: [.jsRealmObject]) { b in
+    let d8Realm = b.createNamedVariable(forBuiltin: "Realm")
+    withEqualProbability(
+        {
+            b.callMethod("create", on: d8Realm)
+        },
+        {
+            b.callMethod("createAllowCrossRealmAccess", on: d8Realm)
+        },
+        {
+            b.callMethod("current", on: d8Realm)
+        })
+}
+
+private func setRealmShared(_ b: ProgramBuilder) {
+    // Choose the value before creating a variable for the Realm built-in, to discourage
+    // Realm.shared = Realm.
+    let jsVar = b.randomVariable(ofType: .object()) ?? b.randomJsVariable()
+    let d8Realm = b.createNamedVariable(forBuiltin: "Realm")
+    b.setProperty("shared", of: d8Realm, to: jsVar)
+}
+
+private func getRealmShared(_ b: ProgramBuilder) {
+    let d8Realm = b.createNamedVariable(forBuiltin: "Realm")
+    b.getProperty("shared", of: d8Realm)
+}
+
+public let RealmEvalGenerator = CodeGenerator(
+    "RealmEvalGenerator", inputs: .required(.jsRealmObject, .realmCodeString)
+) { b, realm, code in
+    withProbability(0.8) {
+        setRealmShared(b)
+    }
+
+    let d8Realm = b.createNamedVariable(forBuiltin: "Realm")
+    // If we evaluate the same code string twice, the second evaluation might throw. Add a guard
+    // with a high probability.
+    b.callMethod("eval", on: d8Realm, withArgs: [realm, code], guard: probability(0.9))
+
+    withProbability(0.8) {
+        getRealmShared(b)
+    }
+}
+
+public let RealmGlobalGenerator = CodeGenerator(
+    "RealmGlobalGenerator", inputs: .required(.jsRealmObject), produces: [.object()]
+) { b, realm in
+    let d8Realm = b.createNamedVariable(forBuiltin: "Realm")
+    b.callMethod("global", on: d8Realm, withArgs: [realm])
+}
+
+public let RealmCodeStringGenerator = CodeGenerator(
+    "RealmCodeStringGenerator",
+    [
+        GeneratorStub("RealmCodeStringBeginGenerator", provides: [.javascript]) { b in
+            b.emit(BeginRealmCodeString())
+            b.buildPrefix()
+            withProbability(0.8) {
+                // Read Realm.shared to encourage its use inside the code string.
+                getRealmShared(b)
+            }
+        },
+        GeneratorStub(
+            "RealmCodeStringEndGenerator", inContext: .single([.javascript]),
+            produces: [.realmCodeString]
+        ) { b in
+            withProbability(0.8) {
+                // Write Realm.shared inside the code string, with the hope that it'll be used outside.
+                setRealmShared(b)
+            }
+            b.emit(EndRealmCodeString())
+        },
+    ])
+
 public let WasmStructGenerator = CodeGenerator("WasmStructGenerator") { b in
     b.eval("%WasmStruct()", hasOutput: true)
 }
@@ -297,10 +451,22 @@ public let SharedObjectGenerator = CodeGenerator("SharedObjectGenerator", inputs
     b.eval("%ShareObject(%@)", with: [v], hasOutput: true)
 }
 
-public let PretenureAllocationSiteGenerator = CodeGenerator(
-    "PretenureAllocationSiteGenerator", inputs: .required(.object())
-) { b, obj in
-    b.eval("%PretenureAllocationSite(%@)", with: [obj])
+public let ArrayBufferDetachGenerator = CodeGenerator(
+    "ArrayBufferDetachGenerator", inputs: .required(.jsArrayBuffer)
+) { b, buffer in
+    if probability(0.8) {
+        b.eval("%ArrayBufferDetach(%@)", with: [buffer])
+    } else {
+        // Setting a detach key overwrites JSArrayBuffer::views_or_detach_key_
+        // with a Cell, which disables single-view tracking in AttachView and
+        // TryDetachViews. Sometimes leave the buffer attached so subsequent
+        // view creations or transfers observe has_detach_key().
+        let key = b.randomJsVariable()
+        b.eval("%ArrayBufferSetDetachKey(%@, %@)", with: [buffer, key])
+        if probability(0.8) {
+            b.eval("%ArrayBufferDetach(%@, %@)", with: [buffer, key])
+        }
+    }
 }
 
 public let HoleNanGenerator = CodeGenerator("HoleNanGenerator") { b in
@@ -309,6 +475,10 @@ public let HoleNanGenerator = CodeGenerator("HoleNanGenerator") { b in
 
 public let UndefinedNanGenerator = CodeGenerator("UndefinedNanGenerator") { b in
     b.eval("%GetUndefinedNaN()", hasOutput: true)
+}
+
+public let UndetectableGenerator = CodeGenerator("UndetectableGenerator") { b in
+    b.eval("%GetUndetectable()", hasOutput: true)
 }
 
 public let HeapNumberGenerator = CodeGenerator("HeapNumberGenerator", inputs: .preferred(.integer))
@@ -643,32 +813,34 @@ public let V8RegExpFuzzer = ProgramTemplate("RegExpFuzzer") { b in
     // Taken from: https://source.chromium.org/chromium/chromium/src/+/refs/heads/main:v8/test/fuzzer/regexp-builtins.cc;l=212;drc=a61b95c63b0b75c1cfe872d9c8cdf927c226046e
     let twoByteSubjectString = "f\\uD83D\\uDCA9ba\\u2603"
 
-    let replacementCandidates = [
-        "'X'",
-        "'$1$2$3'",
-        "'$$$&$`$\\'$1'",
-        "() => 'X'",
-        "(arg0, arg1, arg2, arg3, arg4) => arg0 + arg1 + arg2 + arg3 + arg4",
-        "() => 42",
+    let stringReplacementPatterns = [
+        "X",
+        "$1$2$3",
+        "$$$&$`$' $1",
     ]
 
-    let lastIndices = [
-        "undefined", "-1", "0",
-        "1", "2", "3",
-        "4", "5", "6",
-        "7", "8", "9",
-        "50", "4294967296", "2147483647",
-        "2147483648", "NaN", "Not a Number",
+    let lastIndexNumbers: [Int64] = [
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 50, 2_147_483_647, 2_147_483_648, 4_294_967_296,
     ]
 
     let f = b.buildPlainFunction(with: .parameters(n: 0)) { _ in
         let (pattern, flags) = b.randomRegExpPatternAndFlags()
         let regExpVar = b.loadRegExp(pattern, flags)
 
-        let lastIndex = chooseUniform(from: lastIndices)
-        let lastIndexString = b.loadString(lastIndex)
+        let lastIndexVar = withProbability(
+            0.9,
+            do: {
+                b.loadInt(chooseUniform(from: lastIndexNumbers))
+            },
+            else: {
+                withEqualProbability(
+                    { b.loadUndefined() },
+                    { b.loadFloat(Double.nan) },
+                    { b.loadString("Not a Number") }
+                )
+            })
 
-        b.setProperty("lastIndex", of: regExpVar, to: lastIndexString)
+        b.setProperty("lastIndex", of: regExpVar, to: lastIndexVar)
 
         let subjectVar: Variable
 
@@ -694,13 +866,43 @@ public let V8RegExpFuzzer = ProgramTemplate("RegExpFuzzer") { b in
                         b.reassign(variable: resultVar, value: res)
                     },
                     {
+                        let prop = b.getProperty("matchAll", of: symbol)
+                        var res = b.callComputedMethod(prop, on: regExpVar, withArgs: [subjectVar])
+                        if probability(0.5) {
+                            // Symbol.matchAll returns a lazy iterator, so spread it into an array
+                            // half the time to eagerly execute the RegExp matching on fast/slow
+                            // paths, while keeping the raw iterator object the other half.
+                            res = b.createArray(with: [res], spreading: [true])
+                        }
+                        b.reassign(variable: resultVar, value: res)
+                    },
+                    {
                         let prop = b.getProperty("replace", of: symbol)
                         let replacement = withEqualProbability(
                             {
                                 b.loadString(b.randomString())
                             },
                             {
-                                b.loadString(chooseUniform(from: replacementCandidates))
+                                b.loadString(chooseUniform(from: stringReplacementPatterns))
+                            },
+                            {
+                                withEqualProbability(
+                                    {
+                                        b.buildArrowFunction(with: .parameters(n: 0)) { _ in
+                                            b.doReturn(b.loadString("X"))
+                                        }
+                                    },
+                                    {
+                                        b.buildArrowFunction(with: .parameters(n: 5)) { _ in
+                                            b.build(n: 5)
+                                            b.doReturn(b.randomJsVariable())
+                                        }
+                                    },
+                                    {
+                                        b.buildArrowFunction(with: .parameters(n: 0)) { _ in
+                                            b.doReturn(b.loadInt(42))
+                                        }
+                                    })
                             })
                         let res = b.callComputedMethod(
                             prop, on: regExpVar, withArgs: [subjectVar, replacement])
@@ -713,19 +915,24 @@ public let V8RegExpFuzzer = ProgramTemplate("RegExpFuzzer") { b in
                     },
                     {
                         let prop = b.getProperty("split", of: symbol)
-                        let randomSplitLimit = withEqualProbability(
-                            {
-                                "undefined"
+                        let limit = withProbability(
+                            0.9,
+                            do: {
+                                withEqualProbability(
+                                    {
+                                        // Tests default limit path: limit = 2^32 - 1
+                                        b.loadUndefined()
+                                    },
+                                    {
+                                        b.loadInt(b.randomInt())
+                                    })
                             },
-                            {
-                                "'not a number'"
-                            },
-                            {
-                                String(b.randomInt())
+                            else: {
+                                // Tests string coercion to 0: ToUint32("not a number") -> 0
+                                b.loadString("not a number")
                             })
-                        let limit = b.loadString(randomSplitLimit)
                         let res = b.callComputedMethod(
-                            symbol, on: regExpVar, withArgs: [subjectVar, limit])
+                            prop, on: regExpVar, withArgs: [subjectVar, limit])
                         b.reassign(variable: resultVar, value: res)
                     },
                     {
@@ -1226,43 +1433,71 @@ public let ProtoAssignSeqOptFuzzer = ProgramTemplate("ProtoAssignSeqOptFuzzer") 
     b.build(n: 10)
 }
 
-public let TurbofanTierUpNonInlinedCallFuzzer =
-    ProgramTemplate("TurbofanTierUpNonInlinedCallFuzzer") { b in
+private func turbofanTierUpCallFuzzer(
+    _ name: String, prepareCallee: @escaping (ProgramBuilder, Variable) -> Void
+)
+    -> ProgramTemplate
+{
+    return ProgramTemplate(name) { b in
         b.buildPrefix()
         b.build(n: 50)
-        // Find a function (or generate a new one) to be marked as "never optimize".
-        let unoptimizedFunction =
+        // Find a function (or generate a new one) to be called from the optimized function.
+        let callee =
             b.randomVariable(ofType: .function())
             ?? b.buildPlainFunction(with: .parameters(n: 2)) { _ in
                 b.build(n: 20)
                 b.doReturn(b.randomJsVariable())
             }
-        b.eval("%NeverOptimizeFunction(%@)", with: [unoptimizedFunction])
-        // Create another function that calls the unoptimized function. This will always create a real
-        // call instead of inlining it.
-        let optimizedFunction = b.buildPlainFunction(with: .parameters(n: 0)) { _ in
-            // This should be able to generate interesting things including calls to the unoptimized
+        prepareCallee(b, callee)
+        // Create another function that calls the target function.
+        let optimizedFunction = b.buildPlainFunction(with: .parameters(n: 2)) { _ in
+            // This should be able to generate interesting things including calls to the target
             // function in all kinds of control flow.
             b.build(n: 30)
-            // Also explicitly emit a call to the unoptimized function.
+            // Also explicitly emit a call to the target function.
             b.callFunction(
-                unoptimizedFunction, withArgs: b.randomArguments(forCalling: unoptimizedFunction))
+                callee, withArgs: b.randomArguments(forCalling: callee))
             b.build(n: 10)
         }
         // Collect feedback and optimize the function.
         // Guard all calls. The path where they throw is still interesting as there are
         // optimizations that affect the unwinding logic which we'd like to get coverage for as well.
         b.eval("%PrepareFunctionForOptimization(%@)", with: [optimizedFunction])
-        b.callFunction(optimizedFunction, guard: true)
-        b.callFunction(optimizedFunction, guard: true)
+        b.callFunction(
+            optimizedFunction, withArgs: b.randomArguments(forCalling: optimizedFunction),
+            guard: true)
+        b.callFunction(
+            optimizedFunction, withArgs: b.randomArguments(forCalling: optimizedFunction),
+            guard: true)
         b.eval("%OptimizeFunctionOnNextCall(%@)", with: [optimizedFunction])
-        b.callFunction(optimizedFunction, guard: true)
+        b.callFunction(
+            optimizedFunction, withArgs: b.randomArguments(forCalling: optimizedFunction),
+            guard: true)
     }
+
+}
+
+// Mark the callee as "never optimize" so that calling it from the optimized function always
+// creates a real call instead of inlining it.
+public let TurbofanTierUpNonInlinedCallFuzzer = turbofanTierUpCallFuzzer(
+    "TurbofanTierUpNonInlinedCallFuzzer"
+) { b, unoptimizedFunction in
+    b.eval("%NeverOptimizeFunction(%@)", with: [unoptimizedFunction])
+}
+
+// Mark the callee as "don't eager inline" and gather feedback on it so that calling it from the
+// optimized function either creates a non-inlined call or a non-eagerly inlined call.
+public let TurbofanTierUpNotEagerInlinedCallFuzzer = turbofanTierUpCallFuzzer(
+    "TurbofanTierUpNotEagerInlinedCallFuzzer"
+) { b, notEagerlyInlinedFunction in
+    b.eval("%PrepareFunctionForOptimization(%@)", with: [notEagerlyInlinedFunction])
+    b.eval("%DisableEagerInlining(%@)", with: [notEagerlyInlinedFunction])
+}
 
 // Configure V8 invocation arguments. `forSandbox` is used by the V8SandboxProfile. As the sandbox
 // fuzzer does not crash on regular assertions, most validation flags do not make sense in that
 // configuraiton.
-public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
+public func v8ProcessArgs(config: ProcessArgsConfig, forSandbox: Bool) -> [String] {
     var args = [
         "--expose-gc",
         "--expose-externalize-string",
@@ -1273,6 +1508,7 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
         "--experimental-fuzzing",
         "--js-staging",
         "--wasm-staging",
+        "--wasm-js-interop",
         "--wasm-fast-api",
         "--expose-fast-api",
         "--wasm-test-streaming",  // WebAssembly.compileStreaming & WebAssembly.instantiateStreaming()
@@ -1283,7 +1519,12 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
         args.append("--disable-in-process-stack-traces")
     }
 
-    guard randomize else { return args }
+    guard config.randomize else { return args }
+
+    func chooseBooleanFlagRandomly(_ flag: String) {
+        assert(!flag.starts(with: "--"))
+        args.append(probability(0.5) ? "--\(flag)" : "--no-\(flag)")
+    }
 
     // Prioritize fuzzing "future" logic as it is more likely to have bugs but keep some basic
     // coverage for the shipping non-future logic.
@@ -1310,7 +1551,7 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
         args.append("--no-flush-bytecode")
     }
 
-    if probability(0.1) {
+    if !args.contains("--maglev-as-top-tier") && probability(0.1) {
         args.append("--no-maglev")
     }
 
@@ -1392,14 +1633,12 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
 
     // Enable the shared heap.
     if probability(0.25) {
-        // Either use the shared-string-table (needed for JS shared structs) or only allow
-        // shared strings (needed for shared Wasm objects).
-        args.append(Bool.random() ? "--shared-string-table" : "--shared-strings")
+        args.append("--shared-strings")
     }
 
     if !args.contains("--no-maglev") {
-        if probability(0.5) {
-            args.append("--maglev-untagged-phis")
+        if probability(0.1) {
+            args.append("--no-maglev-untagged-phis")
         }
         if probability(0.1) {
             args.append("--no-maglev-loop-peeling")
@@ -1415,13 +1654,19 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
         }
         if probability(0.2) {
             args.append("--maglev-non-eager-inlining")
+            if probability(0.35) {
+                args.append("--max-maglev-eager-inlined-bytecode-size=0")
+            }
             if probability(0.4) {  // TODO: @tacet decrease this probability to max 0.2
                 args.append("--max-maglev-inlined-bytecode-size-small=0")
             }
         }
+        if !args.contains("--no-turbofan") && probability(0.1) {
+            args.append("--always-osr-from-maglev")
+        }
     }
 
-    if probability(0.7) {
+    if !args.contains("--no-turbofan") && probability(0.7) {
         args.append("--turbolev")
         if probability(0.82) {
             args.append("--turbolev-future")
@@ -1432,10 +1677,44 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
         if probability(0.1) {
             args.append("--maglev-disable-builtin-reducers")
         }
+        if probability(0.1) {
+            args.append("--no-turbolev-untagged-phis")
+        }
+        if probability(0.1) {
+            args.append("--no-turbolev-truncated-int32-phis")
+        }
+        if probability(0.1) {
+            args.append("--no-turbolev-non-eager-inlining")
+        }
+        if probability(0.1) {
+            args.append("--no-turbolev-non-eager-loop-peeling")
+        }
+        if probability(0.1) {
+            args.append("--no-turbolev-eager-loop-peeling-osr")
+        }
+        if probability(0.1) {
+            let maxInlinedSize = Int.random(in: 0...920)
+            args.append("--max-inlined-bytecode-size=\(maxInlinedSize)")
+            args.append(
+                "--max-inlined-bytecode-size-cumulative=\(maxInlinedSize + Int.random(in: 0...920))"
+            )
+        }
+        if !args.contains("--max-inlined-bytecode-size-small=0") && probability(0.1) {
+            args.append("--max-inlined-bytecode-size-small=\(Int.random(in: 0...54))")
+        }
+        if probability(0.1) {
+            args.append(
+                "--max-inlined-bytecode-size-small-with-heapnum-in-out=\(Int.random(in: 0...150))")
+        }
     }
 
-    if probability(0.1) {
-        args.append("--harmony-struct")
+    // Optimized code coverage is only produced by Maglev and Turbolev (not by TurboFan).
+    let maglevEnabled = !args.contains("--no-maglev")
+    let turbolevEnabled = args.contains("--turbolev")
+    if !forSandbox && (maglevEnabled || turbolevEnabled)
+        && probability(config.isWasmEnabled ? 0.1 : 0.2)
+    {
+        args.append("--fuzzilli-enable-optimized-code-coverage")
     }
 
     if probability(0.1) {
@@ -1483,6 +1762,10 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
         args.append("--stress-wasm-stack-switching")
     }
 
+    if config.enableCustomDescriptors {
+        chooseBooleanFlagRandomly("wasm-merged-descriptors")
+    }
+
     if probability(0.5) {
         args.append("--proto-assign-seq-lazy-func-opt")
         if probability(0.5) {
@@ -1523,6 +1806,12 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
             // TODO(tacet): update the Turbolev conditions to !args.contains("--no-turbolev") after Turbolev trial
             args.append("--maglev-assert-types")
         }
+        if args.contains("--turbolev") && probability(0.2) {
+            args.append("--maglev-range-verification")
+        }
+        if probability(0.2) {
+            args.append("--verify-turboshaft")
+        }
         if probability(0.2) {
             args.append("--turboshaft-verify-load-elimination")
         }
@@ -1554,9 +1843,28 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
     }
     if probability(0.1) {
         args.append("--stress-ic")
+    } else if probability(0.1) {
+        args.append("--no-use-ic")
+    }
+    if probability(0.1) {
+        args.append("--invocation-count-for-feedback-allocation=\(Int.random(in: 0...8))")
+    }
+    if probability(0.1) {
+        args.append("--no-additive-safe-int-feedback")
     }
     if probability(0.1) {
         args.append("--optimize-on-next-call-optimizes-to-maglev")
+    }
+    if !args.contains("--no-turbofan") && probability(0.2) {
+        args.append("--optimize-maglev-optimizes-to-turbofan")
+    }
+    if !args.contains("--no-turbofan") && !args.contains("--assert-types") {
+        if probability(0.25) {
+            args.append("--stress-concurrent-inlining")
+            if probability(0.2) {
+                args.append("--stress-concurrent-inlining-attach-code")
+            }
+        }
     }
 
     //
@@ -1602,75 +1910,66 @@ public func v8ProcessArgs(randomize: Bool, forSandbox: Bool) -> [String] {
     // More exotic configuration changes.
     //
     if probability(0.05) {
-        func chooseBooleanFlag(_ flag: String) {
-            assert(!flag.starts(with: "--"))
-            args.append(probability(0.5) ? "--\(flag)" : "--no-\(flag)")
-        }
-
         if probability(0.5) { args.append("--stress-gc-during-compilation") }
         if probability(0.5) { args.append("--lazy-new-space-shrinking") }
         if probability(0.5) { args.append("--stress-wasm-memory-moving") }
         if probability(0.5) { args.append("--stress-background-compile") }
-        if probability(0.5) { args.append("--parallel-compile-tasks-for-lazy") }
-        if probability(0.5) { args.append("--parallel-compile-tasks-for-eager-toplevel") }
 
-        chooseBooleanFlag("always-sparkplug")
-        chooseBooleanFlag("always-osr")
-        chooseBooleanFlag("concurrent-osr")
-        chooseBooleanFlag("force-slow-path")
-        chooseBooleanFlag("lazy")
-        chooseBooleanFlag("lazy-eval")
+        chooseBooleanFlagRandomly("always-sparkplug")
+        chooseBooleanFlagRandomly("always-osr")
+        chooseBooleanFlagRandomly("concurrent-osr")
+        chooseBooleanFlagRandomly("force-slow-path")
+        chooseBooleanFlagRandomly("lazy")
+        chooseBooleanFlagRandomly("lazy-eval")
 
         // Maglev related flags
-        chooseBooleanFlag("maglev-inline-api-calls")
-        chooseBooleanFlag("maglev-inlining")
-        chooseBooleanFlag("maglev-optimistic-peeled-loops")
-        chooseBooleanFlag("maglev-pretenure-store-values")
-        chooseBooleanFlag("maglev-poly-calls")
-        chooseBooleanFlag("maglev-truncation")
-        chooseBooleanFlag("maglev-cse")
-        chooseBooleanFlag("maglev-range-analysis")
-        chooseBooleanFlag("maglev-escape-analysis")
-        chooseBooleanFlag("maglev-licm")
+        chooseBooleanFlagRandomly("maglev-inline-api-calls")
+        chooseBooleanFlagRandomly("maglev-inlining")
+        chooseBooleanFlagRandomly("maglev-optimistic-peeled-loops")
+        chooseBooleanFlagRandomly("maglev-poly-calls")
+        chooseBooleanFlagRandomly("maglev-truncation")
+        chooseBooleanFlagRandomly("maglev-cse")
+        chooseBooleanFlagRandomly("maglev-range-analysis")
+        chooseBooleanFlagRandomly("maglev-escape-analysis")
 
         // Compiler related flags
-        chooseBooleanFlag("turbo-move-optimization")
-        chooseBooleanFlag("turbo-jt")  // jump threading
-        chooseBooleanFlag("turbo-loop-peeling")
-        chooseBooleanFlag("turbo-loop-variable")
-        chooseBooleanFlag("turbo-loop-rotation")
-        chooseBooleanFlag("turbo-cf-optimization")
-        chooseBooleanFlag("turbo-escape")
-        chooseBooleanFlag("turbo-allocation-folding")
-        chooseBooleanFlag("turbo-instruction-scheduling")
-        chooseBooleanFlag("turbo-stress-instruction-scheduling")
-        chooseBooleanFlag("turbo-store-elimination")
-        chooseBooleanFlag("turbo-rewrite-far-jumps")
-        chooseBooleanFlag("turbo-optimize-apply")
-        chooseBooleanFlag("turbo-load-elimination")
-        chooseBooleanFlag("turbo-inlining")
-        chooseBooleanFlag("turbo-splitting")
+        chooseBooleanFlagRandomly("turbo-move-optimization")
+        chooseBooleanFlagRandomly("turbo-jt")  // jump threading
+        chooseBooleanFlagRandomly("turbo-loop-peeling")
+        chooseBooleanFlagRandomly("turbo-loop-variable")
+        chooseBooleanFlagRandomly("turbo-loop-rotation")
+        chooseBooleanFlagRandomly("turbo-cf-optimization")
+        chooseBooleanFlagRandomly("turbo-escape")
+        chooseBooleanFlagRandomly("turbo-allocation-folding")
+        chooseBooleanFlagRandomly("turbo-instruction-scheduling")
+        chooseBooleanFlagRandomly("turbo-stress-instruction-scheduling")
+        chooseBooleanFlagRandomly("turbo-store-elimination")
+        chooseBooleanFlagRandomly("turbo-rewrite-far-jumps")
+        chooseBooleanFlagRandomly("turbo-optimize-apply")
+        chooseBooleanFlagRandomly("turbo-load-elimination")
+        chooseBooleanFlagRandomly("turbo-inlining")
         args.append(
             chooseUniform(from: [
                 "--no-enable-sse3", "--no-enable-ssse3", "--no-enable-sse4-1", "--no-enable-sse4-2",
-                "--no-enable-avx", "--no-enable-avx2",
+                "--no-enable-avx", "--no-enable-avx2", "--no-enable-sahf", "--no-enable-fma3",
+                "--no-enable-bmi1", "--no-enable-bmi2", "--no-enable-lzcnt", "--no-enable-popcnt",
             ]))
 
-        chooseBooleanFlag("turboshaft-loop-unrolling")
-        chooseBooleanFlag("turboshaft-load-elimination")
-        chooseBooleanFlag("turboshaft-string-concat-escape-analysis")
+        chooseBooleanFlagRandomly("turboshaft-loop-unrolling")
+        chooseBooleanFlagRandomly("turboshaft-load-elimination")
+        chooseBooleanFlagRandomly("turboshaft-string-concat-escape-analysis")
 
         // Wasm related flags
-        chooseBooleanFlag("wasm-loop-peeling")
-        chooseBooleanFlag("turboshaft-wasm-load-elimination")
-        chooseBooleanFlag("wasm-loop-unrolling")
-        chooseBooleanFlag("wasm-inlining")
-        chooseBooleanFlag("wasm-opt")
-        chooseBooleanFlag("wasm-deopt")
-        chooseBooleanFlag("wasm-enforce-bounds-checks")
-        chooseBooleanFlag("wasm-math-intrinsics")
-        chooseBooleanFlag("wasm-bulkmem-inlining")
-        chooseBooleanFlag("wasm-lazy-compilation")
+        chooseBooleanFlagRandomly("wasm-loop-peeling")
+        chooseBooleanFlagRandomly("turboshaft-wasm-load-elimination")
+        chooseBooleanFlagRandomly("wasm-loop-unrolling")
+        chooseBooleanFlagRandomly("wasm-inlining")
+        chooseBooleanFlagRandomly("wasm-opt")
+        chooseBooleanFlagRandomly("wasm-deopt")
+        chooseBooleanFlagRandomly("wasm-enforce-bounds-checks")
+        chooseBooleanFlagRandomly("wasm-math-intrinsics")
+        chooseBooleanFlagRandomly("wasm-bulkmem-inlining")
+        chooseBooleanFlagRandomly("wasm-lazy-compilation")
     }
 
     return args

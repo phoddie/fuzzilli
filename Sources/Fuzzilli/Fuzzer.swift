@@ -132,7 +132,7 @@ public class Fuzzer {
     }
 
     func getConvergencePatternsForTesting() -> [String: Int] {
-        return self.currentCorpusImportJob.convergencePatterns
+        return self.currentCorpusImportJob.statistics.convergencePatterns
     }
 
     /// Start time of this fuzzing session
@@ -223,9 +223,8 @@ public class Fuzzer {
         self.timers = Timers(queue: self.queue)
         self.engine = engine
         self.mutators = mutators
-        self.codeGenerators = codeGenerators
-
-        self.programTemplates = programTemplates
+        self.codeGenerators = codeGenerators.mapElements { $0.clone() }
+        self.programTemplates = programTemplates.mapElements { $0.clone() }
         self.evaluator = evaluator
         self.environment = environment
         self.lifter = lifter
@@ -235,7 +234,8 @@ public class Fuzzer {
         self.minimizer = minimizer
         self.logger = Logger(withLabel: "Fuzzer")
         self.contextGraph = ContextGraph(
-            for: codeGenerators, isBundle: configuration.generateBundle, withLogger: self.logger)
+            for: self.codeGenerators, isBundle: configuration.generateBundle,
+            withLogger: self.logger)
 
         self.corpusGenerationEngine = GenerativeEngine(generateBundle: configuration.generateBundle)
         // Pass-through any postprocessor to the generative engine.
@@ -455,6 +455,15 @@ public class Fuzzer {
 
         logger.info("Shutting down due to \(reason)")
         dispatchEvent(events.Shutdown, data: reason)
+
+        corpusGenerationEngine.shutdown()
+        minimizer.shutdown()
+        corpus.shutdown()
+        environment.shutdown()
+        evaluator.shutdown()
+        engine.shutdown()
+        referenceRunner?.shutdown()
+        runner.shutdown()
 
         dispatchEvent(events.ShutdownComplete, data: reason)
     }
@@ -765,6 +774,24 @@ public class Fuzzer {
     public func scheduleCorpusImport(
         _ corpus: [Program], importMode: CorpusImportMode
     ) {
+        // In the default corpus import mode (where we only keep interesting samples), the order
+        // of imported programs matters as earlier samples may cause later samples to not be
+        // added to the corpus (because they no longer add any new coverage). To not create an
+        // artifical bias due to the order/filenames, we shuffle the corpus here.
+        let shuffledCorpus = corpus.shuffled()
+        let importQueue = ThreadSafeImportQueue(shuffledCorpus)
+        scheduleCorpusImport(importQueue, importMode: importMode)
+    }
+
+    /// Schedules an existing import queue of programs to be imported into this fuzzer.
+    ///
+    /// If `reportsStatistics` is false, the final import statistics aren't printed once the queue is
+    /// depleted. This is used by instances that import (part of) a shared queue on behalf of another
+    /// instance, which reports the statistics of the whole import instead.
+    public func scheduleCorpusImport(
+        _ importQueue: ThreadSafeImportQueue, importMode: CorpusImportMode,
+        reportsStatistics: Bool = true
+    ) {
         dispatchPrecondition(condition: .onQueue(queue))
         // Currently we only allow corpus import when the fuzzer is still uninitialized.
         // If necessary, this can be changed, but we'd need to be able to correctly handle the .waiting -> .corpusImport state transition.
@@ -775,25 +802,101 @@ public class Fuzzer {
             return logger.error("Cannot currently schedule multiple corpus imports")
         }
 
-        guard !corpus.isEmpty else {
+        guard !importQueue.isEmpty else {
             // Nothing to do.
             return
         }
 
-        // In the default corpus import mode (where we only keep interesting samples), the order
-        // of imported programs matters as earlier samples may cause later samples to not be
-        // added to the corpus (because they no longer add any new coverage). To not create an
-        // artifical bias due to the order/filenames, we shuffle the corpus here.
-        let shuffledCorpus = corpus.shuffled()
-
-        currentCorpusImportJob = CorpusImportJob(corpus: shuffledCorpus, mode: importMode)
+        currentCorpusImportJob = CorpusImportJob(
+            queue: importQueue, mode: importMode, reportsStatistics: reportsStatistics)
         changeState(to: .corpusImport)
+    }
+
+    /// Returns the current corpus import job if a corpus import is in progress.
+    public var currentImportJob: CorpusImportJob? {
+        guard state == .corpusImport else { return nil }
+        return currentCorpusImportJob
+    }
+
+    /// Returns the currently active import queue if a corpus import is in progress.
+    public var currentImportQueue: ThreadSafeImportQueue? {
+        return currentImportJob?.queue
     }
 
     /// Computes and returns the corpus import progress as percentage.
     public func corpusImportProgress() -> Double {
         assert(state == .corpusImport)
         return currentCorpusImportJob.progress()
+    }
+
+    /// Whether the internal state of this fuzzer can be exported and restored elsewhere (e.g. on
+    /// another instance) without having to re-execute the programs in its corpus.
+    public var supportsFastStateSynchronization: Bool {
+        // We might eventually need to check that the other relevant components
+        // (in particular the evaluator) support this as well, but currenty all
+        // of them do.
+        return corpus.supportsFastStateSynchronization
+    }
+
+    /// Exports the internal state of this fuzzer.
+    ///
+    /// The state returned by this function can be passed to the importState method to restore
+    /// the state. This can be used to synchronize different fuzzer instances and makes it
+    /// possible to resume a previous fuzzing run at a later time.
+    /// Note that for this to work, the instances need to be configured identically, i.e. use
+    /// the same components (in particular, corpus) and the same build of the target engine.
+    public func exportState() throws -> Data {
+        dispatchPrecondition(condition: .onQueue(queue))
+        assert(state != .waiting)
+
+        if supportsFastStateSynchronization {
+            let state = try Fuzzilli_Protobuf_FuzzerState.with {
+                $0.corpus = try corpus.exportState()
+                $0.evaluatorState = evaluator.exportState()
+                $0.isWasmEnabled = config.isWasmEnabled
+                $0.areBundlesEnabled = config.generateBundle
+            }
+            return try state.serializedData()
+        } else {
+            // Just export all samples in the current corpus
+            return try encodeProtobufCorpus(corpus.allPrograms())
+        }
+    }
+
+    /// Set the state of this fuzzer instance to the given state.
+    ///
+    /// The given state must've previously been exported by exportState() above. Further, the exporting
+    /// and importing instances need to be configured identically, see above.
+    public func importState(_ data: Data) throws {
+        dispatchPrecondition(condition: .onQueue(queue))
+
+        if supportsFastStateSynchronization {
+            let state = try Fuzzilli_Protobuf_FuzzerState(serializedBytes: data)
+
+            if state.isWasmEnabled != config.isWasmEnabled {
+                // If the wasm enablement is different, we can't safely import the corpus.
+                let parentState = config.isWasmEnabled ? "enabled" : "disabled"
+                let selfState = state.isWasmEnabled ? "enabled" : "disabled"
+                throw FuzzilliError.corpusImportError(
+                    "Inconsistent state between distributed nodes: The parent has wasm \(parentState) while the current fuzzer has wasm \(selfState)!"
+                )
+            }
+
+            if state.areBundlesEnabled != config.generateBundle {
+                // Ditto for bundles.
+                let parentState = config.generateBundle ? "enabled" : "disabled"
+                let selfState = state.areBundlesEnabled ? "enabled" : "disabled"
+                throw FuzzilliError.corpusImportError(
+                    "Inconsistent state between distributed nodes: The parent has bundles \(parentState) while the current fuzzer has wasm \(selfState)!"
+                )
+            }
+
+            try corpus.importState(state.corpus)
+            try evaluator.importState(state.evaluatorState)
+        } else {
+            let corpus = try decodeProtobufCorpus(data)
+            scheduleCorpusImport(corpus, importMode: .interestingOnly(shouldMinimize: false))
+        }
     }
 
     /// Executes a program.
@@ -838,14 +941,23 @@ public class Fuzzer {
         _ program: Program, havingAspects aspects: ProgramAspects, origin: ProgramOrigin,
         withExectime exectime: TimeInterval
     ) -> Bool {
+        dispatchEvent(events.MaybeInterestingProgramFound)
         var aspects = aspects
         var pattern = ""
         slowestDeterminismRun = exectime
 
+        // If the corpus is a RarityCorpus, intersect the full coverage of the determinism check runs below
+        // and, later, of the minimized program.
+        let rarityCorpus = corpus as? RarityCorpus
+        rarityCorpus?.startCollectingFullCoverage()
+        defer { _ = rarityCorpus?.stopCollectingFullCoverage() }
+
         // Determine which (if any) aspects of the program are triggered deterministically.
         // For that, the sample is executed a few more times and the intersection of the interesting aspects of each execution is computed.
         // Once that intersection is stable, the remaining aspects are considered to be triggered deterministically.
-        let minAttempts = 5
+        // Programs imported from another fuzzer instance have already been checked for determinism and minimized by the
+        // sender, so a single intersection run suffices once their newly triggered local aspects converge.
+        let minAttempts = origin.isFromOtherInstance() ? 1 : 5
         let maxAttempts = 50
         var didConverge = false
         var attempt = 0
@@ -853,7 +965,7 @@ public class Fuzzer {
             attempt += 1
             if attempt > maxAttempts {
                 logger.warning(
-                    "Sample did not converage after \(maxAttempts) attempts. Discarding it")
+                    "Sample did not converge after \(maxAttempts) attempts. Discarding it")
                 // This case is rare, and we do not track convergence patterns here as extremely long patterns are not expected to be interesting.
                 return false
             }
@@ -876,6 +988,8 @@ public class Fuzzer {
             aspects = intersection
         } while !didConverge || attempt < minAttempts
 
+        let deterministicCoverage = rarityCorpus?.stopCollectingFullCoverage()
+
         if isTrackingConvergencePatterns {
             currentCorpusImportJob.recordConvergencePattern(pattern)
         }
@@ -886,7 +1000,8 @@ public class Fuzzer {
 
         // Determine whether the program needs to be minimized, then, using this helper function, dispatch the appropriate
         // event and insert the sample into the corpus.
-        func finishProcessing(_ program: Program) {
+        // `minimizedCoverage` is the coverage of the minimized program, or nil if minimization did not change it.
+        func finishProcessing(_ program: Program, minimizedCoverage: CoverageBitmap? = nil) {
             if config.enableInspection {
                 if origin == .local {
                     program.comments.add("Program is interesting due to \(aspects)", at: .footer)
@@ -900,7 +1015,13 @@ public class Fuzzer {
 
             // If we're running in static corpus mode, we only add programs to our corpus during corpus import.
             if !config.staticCorpus || origin.isFromCorpusImport() {
-                corpus.add(program, aspects)
+                if let rarityCorpus, let deterministicCoverage {
+                    rarityCorpus.add(
+                        program, deterministicCoverage: deterministicCoverage,
+                        minimizedCoverage: minimizedCoverage)
+                } else {
+                    corpus.add(program, aspects)
+                }
             }
         }
 
@@ -911,10 +1032,11 @@ public class Fuzzer {
             // will only start once the curent sample has been fully processed and inserted into the corpus.
             fuzzGroup.enter()
             minimizer.withMinimizedCopy(
-                program, withAspects: aspects, parentExecTime: slowestDeterminismRun
-            ) { minimizedProgram in
+                program, withAspects: aspects, parentExecTime: slowestDeterminismRun,
+                collectingCoverageOf: rarityCorpus?.covEvaluator
+            ) { minimizedProgram, minimizedCoverage in
                 self.fuzzGroup.leave()
-                finishProcessing(minimizedProgram)
+                finishProcessing(minimizedProgram, minimizedCoverage: minimizedCoverage)
             }
         }
         return true
@@ -980,7 +1102,7 @@ public class Fuzzer {
         fuzzGroup.enter()
         minimizer.withMinimizedCopy(
             program, withAspects: ProgramAspects(outcome: .crashed(termsig))
-        ) { minimizedProgram in
+        ) { minimizedProgram, _ in
             self.fuzzGroup.leave()
             processCommon(minimizedProgram)
         }
@@ -1023,7 +1145,7 @@ public class Fuzzer {
 
         fuzzGroup.enter()
         minimizer.withMinimizedCopy(program, withAspects: ProgramAspects(outcome: .differential)) {
-            minimizedProgram in
+            minimizedProgram, _ in
             self.fuzzGroup.leave()
             processCommon(minimizedProgram)
         }
@@ -1073,94 +1195,20 @@ public class Fuzzer {
             }
 
         case .corpusImport:
-            assert(!currentCorpusImportJob.isFinished)
-            let program = currentCorpusImportJob.nextProgram()
+            guard let (program, totalProcessed) = currentCorpusImportJob.nextProgram() else {
+                finishCorpusImport()
+                break
+            }
 
-            if currentCorpusImportJob.numberOfProgramsProcessedSoFar % 500 == 0 {
+            if totalProcessed % 500 == 0 {
                 logger.info(
-                    "Corpus import progress: processed \(currentCorpusImportJob.numberOfProgramsProcessedSoFar) of \(currentCorpusImportJob.totalNumberOfProgramsToImport) programs"
+                    "Corpus import progress: processed \(totalProcessed) of \(currentCorpusImportJob.totalNumberOfProgramsToImport) programs"
                 )
             }
 
             let (result, fixupAttempts) = importProgramWithFixup(
                 program, origin: .corpusImport(mode: currentCorpusImportJob.importMode))
             currentCorpusImportJob.notifyImportOutcome(result, fixupAttempts: fixupAttempts)
-
-            if currentCorpusImportJob.isFinished {
-                logger.info("Corpus import finished:")
-                logger.info(
-                    "\(currentCorpusImportJob.numberOfProgramsThatExecutedSuccessfullyDuringImport)/\(currentCorpusImportJob.totalNumberOfProgramsToImport) programs executed successfully"
-                )
-                logger.info(
-                    "    Of which \(currentCorpusImportJob.numberOfProgramsThatWereImport) programs were added to the corpus"
-                )
-                logger.info(
-                    "    Of which \(currentCorpusImportJob.numberOfProgramsNotImportedBecauseUninteresting) programs were not interesting (e.g. lack of coverage)"
-                )
-                logger.info(
-                    "\(currentCorpusImportJob.numberOfProgramsThatNeededFixup)/\(currentCorpusImportJob.totalNumberOfProgramsToImport) programs needed fixup during import"
-                )
-                logger.info(
-                    "    \(currentCorpusImportJob.numberOfProgramsThatNeededOneFixupAttempt) succeeded after attempt 1"
-                )
-                logger.info(
-                    "    \(currentCorpusImportJob.numberOfProgramsThatNeededTwoFixupAttempts) succeeded after attempt 2"
-                )
-                logger.info(
-                    "    \(currentCorpusImportJob.numberOfProgramsThatNeededThreeFixupAttempts) succeeded after attempt 3"
-                )
-                logger.info(
-                    "\(currentCorpusImportJob.numberOfProgramsThatFailedDuringImport)/\(currentCorpusImportJob.totalNumberOfProgramsToImport) programs failed to execute (even after fixup) and weren't imported"
-                )
-                logger.info(
-                    "\(currentCorpusImportJob.numberOfProgramsThatTimedOutDuringImport)/\(currentCorpusImportJob.totalNumberOfProgramsToImport) programs timed out and weren't imported"
-                )
-                if !config.isWasmEnabled {
-                    logger.info(
-                        "\(currentCorpusImportJob.numberOfProgramsRequiringWasmButDisabled)/\(currentCorpusImportJob.totalNumberOfProgramsToImport) programs require Wasm which is disabled"
-                    )
-                    if currentCorpusImportJob.numberOfProgramsRequiringWasmButDisabled > 0
-                        && config.storagePath != nil
-                    {
-                        logger.info(
-                            "  These programs have been stored at \(config.storagePath!)/\(Configuration.excludedWasmDirectory)/"
-                        )
-                    }
-                }
-                if !config.generateBundle {
-                    logger.info(
-                        "\(currentCorpusImportJob.numberOfProgramsRequiringBundlesButDisabled)/\(currentCorpusImportJob.totalNumberOfProgramsToImport) programs require bundles which are disabled"
-                    )
-                }
-
-                let successRatio =
-                    Double(
-                        currentCorpusImportJob.numberOfProgramsThatExecutedSuccessfullyDuringImport)
-                    / Double(currentCorpusImportJob.totalNumberOfProgramsToImport)
-                let failureRatio = 1.0 - successRatio
-                if failureRatio >= 0.25 {
-                    let reason =
-                        config.isWasmEnabled
-                        ? "execute successfully"
-                        : "execute successfully or require currently disabled wasm or bundles"
-                    logger.warning(
-                        "\(String(format: "%.2f", failureRatio * 100))% of imported programs failed to \(reason) and therefore couldn't be imported."
-                    )
-                }
-
-                if config.trackConvergencePatterns {
-                    logger.info("Convergence patterns report:")
-                    let sortedPatterns = currentCorpusImportJob.convergencePatterns.sorted {
-                        $0.value > $1.value
-                    }
-                    for (pattern, count) in sortedPatterns {
-                        logger.info("    \(pattern): \(count)")
-                    }
-                }
-
-                dispatchEvent(events.CorpusImportComplete)
-                changeState(to: .fuzzing)
-            }
 
         case .corpusGeneration:
             // We should never perform corpus generation if we're using a static corpus.
@@ -1196,6 +1244,116 @@ public class Fuzzer {
         }
     }
 
+    /// Completes the current corpus import: prints the final import statistics, dispatches the
+    /// CorpusImportComplete event and transitions to the .fuzzing state.
+    private func finishCorpusImport() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        assert(state == .corpusImport)
+        if currentCorpusImportJob.reportsStatistics {
+            printFinalCorpusImportStats()
+        }
+        dispatchEvent(events.CorpusImportComplete)
+        changeState(to: .fuzzing)
+    }
+
+    /// Completes the current corpus import, which was performed by other instances on behalf of this
+    /// fuzzer (e.g. during a parallel corpus import), by adopting their (merged) state.
+    ///
+    /// This imports the given state (if any), dispatches the InterestingProgramFound event for all
+    /// programs of the resulting corpus (so that, for example, they are stored on disk), and then
+    /// completes the corpus import like a regular one, see finishCorpusImport().
+    public func finishCorpusImport(adopting importedState: Data?) throws {
+        dispatchPrecondition(condition: .onQueue(queue))
+        assert(state == .corpusImport)
+        assert(corpus.isEmpty)
+
+        if let importedState {
+            try importState(importedState)
+        }
+        let origin = ProgramOrigin.corpusImport(mode: currentCorpusImportJob.importMode)
+        for program in corpus.allPrograms() {
+            dispatchEvent(events.InterestingProgramFound, data: (program, origin))
+        }
+        finishCorpusImport()
+    }
+
+    private func printFinalCorpusImportStats() {
+        let stats = currentCorpusImportJob.statistics
+        let processed = stats.numberOfProgramsProcessedSoFar
+        guard processed > 0 else { return }
+
+        logger.info("Corpus import finished:")
+        logger.info(
+            "\(stats.numberOfProgramsThatExecutedSuccessfullyDuringImport)/\(processed) programs executed successfully"
+        )
+        logger.info(
+            "    Of which \(stats.numberOfProgramsThatWereImport) programs were added to the corpus"
+        )
+        logger.info(
+            "    Of which \(stats.numberOfProgramsNotImportedBecauseUninteresting) programs were not interesting (e.g. lack of coverage)"
+        )
+        logger.info(
+            "\(stats.numberOfProgramsThatNeededFixup)/\(processed) programs needed fixup during import"
+        )
+        logger.info(
+            "    \(stats.numberOfProgramsThatNeededOneFixupAttempt) succeeded after attempt 1"
+        )
+        logger.info(
+            "    \(stats.numberOfProgramsThatNeededTwoFixupAttempts) succeeded after attempt 2"
+        )
+        logger.info(
+            "    \(stats.numberOfProgramsThatNeededThreeFixupAttempts) succeeded after attempt 3"
+        )
+        logger.info(
+            "\(stats.numberOfProgramsThatFailedDuringImport)/\(processed) programs failed to execute (even after fixup) and weren't imported"
+        )
+        logger.info(
+            "\(stats.numberOfProgramsThatTimedOutDuringImport)/\(processed) programs timed out and weren't imported"
+        )
+        if !config.isWasmEnabled {
+            logger.info(
+                "\(stats.numberOfProgramsRequiringWasmButDisabled)/\(processed) programs require Wasm which is disabled"
+            )
+            if stats.numberOfProgramsRequiringWasmButDisabled > 0
+                && config.storagePath != nil
+            {
+                logger.info(
+                    "  These programs have been stored at \(config.storagePath!)/\(Configuration.excludedWasmDirectory)/"
+                )
+            }
+        }
+        if !config.generateBundle {
+            logger.info(
+                "\(stats.numberOfProgramsRequiringBundlesButDisabled)/\(processed) programs require bundles which are disabled"
+            )
+        }
+
+        let successRatio =
+            Double(
+                stats.numberOfProgramsThatExecutedSuccessfullyDuringImport)
+            / Double(processed)
+        let failureRatio = 1.0 - successRatio
+        if failureRatio >= 0.25 {
+            let reason =
+                config.isWasmEnabled
+                ? "execute successfully"
+                : "execute successfully or require currently disabled wasm or bundles"
+            logger.warning(
+                "\(String(format: "%.2f", failureRatio * 100))% of imported programs failed to \(reason) and therefore couldn't be imported."
+            )
+        }
+
+        if config.trackConvergencePatterns {
+            logger.info("Convergence patterns report:")
+            let sortedPatterns = stats.convergencePatterns.sorted {
+                $0.value > $1.value
+            }
+            for (pattern, count) in sortedPatterns {
+                logger.info("    \(pattern): \(count)")
+            }
+        }
+    }
+
     /// Constructs a non-trivial program. Useful to measure program execution speed.
     private func makeComplexProgram(builder b: ProgramBuilder) {
         let f = b.buildPlainFunction(with: .parameters(n: 2)) { params in
@@ -1221,7 +1379,7 @@ public class Fuzzer {
         assert(isInitialized)
 
         // Check if we can execute programs
-        var execution = execute(Program(isBundle: false), purpose: .startup)
+        var execution = execute(Program(isBundle: config.generateBundle), purpose: .startup)
         guard case .succeeded = execution.outcome else {
             logger.fatal(
                 "Cannot execute programs (exit code must be zero when no exception was thrown, but execution outcome was \(execution.outcome)). Are the command line flags valid?"
@@ -1427,96 +1585,61 @@ public class Fuzzer {
     }
 
     /// A pending corpus import job together with some statistics.
-    struct CorpusImportJob {
-        private var corpusToImport: [Program]
+    public struct CorpusImportJob {
+        private let importQueue: ThreadSafeImportQueue
 
-        let importMode: CorpusImportMode
+        public let importMode: CorpusImportMode
         let totalNumberOfProgramsToImport: Int
+
+        /// Whether the final import statistics are printed once the import is complete.
+        let reportsStatistics: Bool
 
         // We use a fixup mutator for fixing imported programs that throw an exception.
         let fixupMutator = FixupMutator(name: "CorpusImportFixupMutator")
 
-        private(set) var numberOfProgramsProcessedSoFar = 0
-        private(set) var numberOfProgramsThatExecutedSuccessfullyDuringImport = 0
-        private(set) var numberOfProgramsThatWereImport = 0
-        private(set) var numberOfProgramsNotImportedBecauseUninteresting = 0
-        private(set) var numberOfProgramsThatFailedDuringImport = 0
-        private(set) var numberOfProgramsThatTimedOutDuringImport = 0
-        private(set) var numberOfProgramsThatNeededOneFixupAttempt = 0
-        private(set) var numberOfProgramsThatNeededTwoFixupAttempts = 0
-        private(set) var numberOfProgramsThatNeededThreeFixupAttempts = 0
-        private(set) var numberOfProgramsRequiringWasmButDisabled = 0
-        private(set) var numberOfProgramsRequiringBundlesButDisabled = 0
-        private(set) var convergencePatterns = [String: Int]()
-
-        var numberOfProgramsThatNeededFixup: Int {
-            assert(Fuzzer.maxProgramImportFixupAttempts == 3)
-            return numberOfProgramsThatNeededOneFixupAttempt
-                + numberOfProgramsThatNeededTwoFixupAttempts
-                + numberOfProgramsThatNeededThreeFixupAttempts
+        /// A snapshot of the import statistics. These are tracked by the (thread-safe) import queue,
+        /// so that they are shared by all import jobs consuming programs from the same queue.
+        var statistics: ThreadSafeImportQueue.Statistics {
+            return importQueue.statistics
         }
 
         init(corpus: [Program], mode: CorpusImportMode) {
-            self.corpusToImport = corpus.reversed()  // Programs are taken from the end.
+            self.init(queue: ThreadSafeImportQueue(corpus), mode: mode)
+        }
+
+        init(queue: ThreadSafeImportQueue, mode: CorpusImportMode, reportsStatistics: Bool = true) {
+            self.importQueue = queue
             self.importMode = mode
-            self.totalNumberOfProgramsToImport = corpus.count
+            self.reportsStatistics = reportsStatistics
+            self.totalNumberOfProgramsToImport = queue.initialCount
         }
 
         var isFinished: Bool {
-            return corpusToImport.isEmpty
+            return importQueue.isEmpty
         }
 
-        mutating func nextProgram() -> Program {
-            assert(!isFinished)
-            numberOfProgramsProcessedSoFar += 1
-            return corpusToImport.removeLast()
+        public var queue: ThreadSafeImportQueue {
+            return importQueue
         }
 
-        mutating func recordConvergencePattern(_ pattern: String) {
-            convergencePatterns[pattern, default: 0] += 1
+        /// Dequeues the next program together with the total number of programs dequeued so far by
+        /// all jobs sharing the same import queue, or returns nil if the queue is depleted.
+        func nextProgram() -> (program: Program, totalProcessed: Int)? {
+            return importQueue.nextWithProcessedCount()
         }
 
-        mutating func notifyImportOutcome(_ result: ImportResult, fixupAttempts: Int) {
-            switch result {
-            case .imported:
-                numberOfProgramsThatExecutedSuccessfullyDuringImport += 1
-                numberOfProgramsThatWereImport += 1
-                switch fixupAttempts {
-                case 0: break
-                case 1: numberOfProgramsThatNeededOneFixupAttempt += 1
-                case 2: numberOfProgramsThatNeededTwoFixupAttempts += 1
-                case 3: numberOfProgramsThatNeededThreeFixupAttempts += 1
-                default: fatalError("Unexpected number of fixup rounds: \(fixupAttempts)")
-                }
-            case .dropped:
-                // Dropping a program is treated as success.
-                numberOfProgramsThatExecutedSuccessfullyDuringImport += 1
-                break
-            case .needsWasm:
-                numberOfProgramsRequiringWasmButDisabled += 1
-            case .needsBundles:
-                numberOfProgramsRequiringBundlesButDisabled += 1
-            case .failed(let outcome):
-                switch outcome {
-                case .succeeded:
-                    // The execution succeeded, but the program was not imported (e.g. because it was not interesting).
-                    numberOfProgramsThatExecutedSuccessfullyDuringImport += 1
-                    numberOfProgramsNotImportedBecauseUninteresting += 1
-                case .failed:
-                    numberOfProgramsThatFailedDuringImport += 1
-                case .timedOut:
-                    numberOfProgramsThatTimedOutDuringImport += 1
-                case .crashed, .differential:
-                    // This is unexpected during corpus import (unless it's a crash/differential corpus), so we don't track these.
-                    break
-                }
-            }
+        func recordConvergencePattern(_ pattern: String) {
+            importQueue.recordConvergencePattern(pattern)
+        }
+
+        func notifyImportOutcome(_ result: ImportResult, fixupAttempts: Int) {
+            // The import statistics track the number of programs per fixup attempt, up to three attempts.
+            assert(Fuzzer.maxProgramImportFixupAttempts == 3)
+            importQueue.recordOutcome(result, fixupAttempts: fixupAttempts)
         }
 
         func progress() -> Double {
-            let numberOfProgramsToImport = Double(totalNumberOfProgramsToImport)
-            let numberOfProgramsAlreadyProcessed = Double(numberOfProgramsProcessedSoFar)
-            return numberOfProgramsAlreadyProcessed / numberOfProgramsToImport
+            return importQueue.progress
         }
     }
 }

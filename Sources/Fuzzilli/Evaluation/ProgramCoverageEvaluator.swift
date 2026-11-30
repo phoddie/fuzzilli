@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import Foundation
+import Synchronization
 import libcoverage
 
 /// Represents a set of newly discovered CFG edges in the target program.
@@ -44,7 +45,7 @@ public class CovEdgeSet: ProgramAspects {
     ///
     /// This adds additional copies, but is only hit when new programs are added to the corpus
     /// It is used by corpus schedulers such as MarkovCorpus that require knowledge of which samples trigger which edges
-    public func getEdges() -> [UInt32] {
+    public func getNewEdges() -> [UInt32] {
         return Array(UnsafeBufferPointer(start: edges, count: Int(count)))
     }
 
@@ -69,9 +70,28 @@ public class CovEdgeSet: ProgramAspects {
     }
 }
 
+/// A copy of (or an intersection of several) coverage bitmaps of past executions.
+public final class CoverageBitmap {
+    fileprivate let bits: UnsafeMutablePointer<UInt8>
+    fileprivate let size: Int
+
+    fileprivate init(size: Int) {
+        self.size = size
+        // At least 8 bytes, so that `bits` is always valid, and 8-byte aligned, because libcoverage
+        // reads it as 64-bit words.
+        let byteCount = Swift.max(size, 8)
+        self.bits = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 8)
+            .initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+    }
+
+    deinit {
+        bits.deallocate()
+    }
+}
+
 public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
     /// Counts the number of instances. Used to create unique shared memory regions in every instance.
-    private static var instances = 0
+    private static let instances = Atomic<Int>(0)
 
     /// Whether per-edge hit counts should be tracked as well.
     /// These are expensive to compute, so this need to be enabled explicitly.
@@ -100,8 +120,7 @@ public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
 
         super.init(name: "Coverage")
 
-        let id = ProgramCoverageEvaluator.instances
-        ProgramCoverageEvaluator.instances += 1
+        let id = Self.instances.wrappingAdd(1, ordering: .relaxed).oldValue
 
         context.id = Int32(id)
         guard libcoverage.cov_initialize(&context) == 0 else {
@@ -115,7 +134,7 @@ public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
 
     }
 
-    public func shutdown() {
+    override public func shutdown() {
         guard !isShutDown else { return }
         libcoverage.cov_shutdown(&context)
         isShutDown = true
@@ -123,6 +142,11 @@ public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
 
     deinit {
         shutdown()
+    }
+
+    /// The coverage shared memory, for tests that write coverage like an instrumented engine.
+    var sharedMemory: UnsafeMutableRawPointer {
+        return UnsafeMutableRawPointer(context.shmem)
     }
 
     public func enableEdgeTracking() {
@@ -150,11 +174,16 @@ public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
         return edgeArray
     }
 
-    public func getCurrentEdges() -> [UInt32] {
+    public func getAllEdges() -> [UInt32] {
         var edgeSet = libcoverage.edge_set()
         let result = libcoverage.cov_get_current_edges(&context, &edgeSet)
+        return takeEdges(edgeSet, result: result)
+    }
+
+    /// Frees `edgeSet` and returns its edges, without those reset `maxResetCount` times.
+    private func takeEdges(_ edgeSet: libcoverage.edge_set, result: Int32) -> [UInt32] {
         if result == -1 {
-            logger.error("Error retrieving current edges")
+            logger.error("Error retrieving edges")
             return []
         }
         defer { free(edgeSet.edge_indices) }
@@ -165,6 +194,62 @@ public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
         return buffer.filter { (resetCounts[$0] ?? 0) < maxResetCount }
     }
 
+    /// Returns a new, empty bitmap that can hold the coverage of one execution.
+    public func makeCoverageBitmap() -> CoverageBitmap {
+        return CoverageBitmap(size: Int(context.bitmap_size))
+    }
+
+    /// Copies the coverage bitmap of the last execution into `bitmap`.
+    public func copyCurrentCoverage(into bitmap: CoverageBitmap) {
+        precondition(bitmap.size == Int(context.bitmap_size))
+        libcoverage.cov_copy_current_bitmap(&context, bitmap.bits)
+    }
+
+    /// Returns the edges set in `bitmap` (and in `mask`, if given). Like `getAllEdges`, skips edges
+    /// reset `maxResetCount` times.
+    public func getAllDeterministicEdges(
+        in bitmap: CoverageBitmap, intersectedWith mask: CoverageBitmap? = nil
+    )
+        -> [UInt32]
+    {
+        precondition(bitmap.size == Int(context.bitmap_size))
+        precondition(mask == nil || mask!.size == Int(context.bitmap_size))
+        var edgeSet = libcoverage.edge_set()
+        let result = libcoverage.cov_get_edges_in_bitmap(
+            &context, bitmap.bits, mask?.bits, &edgeSet)
+        return takeEdges(edgeSet, result: result)
+    }
+
+    /// Intersection of the coverage of all `computeAspectIntersection` runs since
+    /// `startCollectingDeterministicCoverage`. Nil when not collecting.
+    private var deterministicCoverage: CoverageBitmap? = nil
+    private var deterministicCoverageRuns = 0
+
+    /// Starts intersecting the full coverage of every `computeAspectIntersection` run.
+    public func startCollectingDeterministicCoverage() {
+        deterministicCoverage = makeCoverageBitmap()
+        deterministicCoverageRuns = 0
+    }
+
+    /// Stops collecting and returns the intersection, or nil if there was no run.
+    public func stopCollectingDeterministicCoverage() -> CoverageBitmap? {
+        let result = deterministicCoverageRuns > 0 ? deterministicCoverage : nil
+        deterministicCoverage = nil
+        deterministicCoverageRuns = 0
+        return result
+    }
+
+    /// Reads `context.shmem->edges`, which `PreExecute` clears before every execution.
+    private func collectDeterministicCoverage() {
+        guard let bitmap = deterministicCoverage else { return }
+        if deterministicCoverageRuns == 0 {
+            libcoverage.cov_copy_current_bitmap(&context, bitmap.bits)
+        } else {
+            libcoverage.cov_intersect_current_bitmap(&context, bitmap.bits)
+        }
+        deterministicCoverageRuns += 1
+    }
+
     override func initialize() {
         // Must clear the shared memory bitmap before every execution
         fuzzer.registerEventListener(for: fuzzer.events.PreExecute) { [weak self] execution in
@@ -172,12 +257,8 @@ public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
             libcoverage.cov_clear_bitmap(&self.context)
         }
 
-        // Unlink the shared memory regions on shutdown
-        fuzzer.registerEventListener(for: fuzzer.events.Shutdown) { [weak self] _ in
-            self?.shutdown()
-        }
-
-        let _ = fuzzer.execute(Program(isBundle: false), purpose: .startup)
+        let _ = fuzzer.execute(
+            Program(isBundle: fuzzer.config.generateBundle), purpose: .startup)
         libcoverage.cov_finish_initialization(&context, shouldTrackEdgeCounts ? 1 : 0)
         logger.info("Initialized, \(context.num_edges) edges")
     }
@@ -249,6 +330,7 @@ public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
         // Execute the program and collect coverage information.
         let execution = fuzzer.execute(program, purpose: .checkForDeterministicBehavior)
         guard execution.outcome == .succeeded else { return nil }
+        collectDeterministicCoverage()
         guard let secondCovEdgeSet = evaluate(execution) as? CovEdgeSet else { return nil }
 
         let firstEdgeSet = Set(
@@ -272,11 +354,109 @@ public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
         return intersectedCovEdgeSet
     }
 
+    /// The header of a coverage state as serialized by exportState().
+    ///
+    /// The serialized state consists of this header followed by the virgin bits and the crash bits,
+    /// both of which are `bitmapSize` bytes long.
+    struct SerializedStateHeader: Equatable {
+        /// The size of the serialized header: num_edges, bitmap_size and found_edges, 4 bytes each.
+        static let size = 12
+
+        var numEdges: UInt32
+        var bitmapSize: UInt32
+        var foundEdges: UInt32
+
+        /// The total size of a serialized state with this header.
+        var stateSize: Int {
+            return Self.size + 2 * Int(bitmapSize)
+        }
+
+        init(numEdges: UInt32, bitmapSize: UInt32, foundEdges: UInt32) {
+            self.numEdges = numEdges
+            self.bitmapSize = bitmapSize
+            self.foundEdges = foundEdges
+        }
+
+        /// Parses the header of the given serialized state, or returns nil if the state is too small.
+        init?(of state: Data) {
+            guard state.count >= Self.size else { return nil }
+            func field(at index: Int) -> UInt32 {
+                return state.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: index * 4, as: UInt32.self)
+                }
+            }
+            self.init(numEdges: field(at: 0), bitmapSize: field(at: 1), foundEdges: field(at: 2))
+        }
+
+        func serialized() -> Data {
+            var data = Data(capacity: Self.size)
+            for var field in [numEdges, bitmapSize, foundEdges] {
+                withUnsafeBytes(of: &field) { data.append(contentsOf: $0) }
+            }
+            return data
+        }
+    }
+
+    /// Merges multiple exported coverage states into a single unified coverage state (taking the union of covered edges).
+    ///
+    /// All states must have been exported by instances using the same build of the target, i.e. they must have
+    /// the same number of edges and bitmap size. Otherwise, this is a fatal error.
+    public static func mergeCoverageStates(_ states: [Data]) -> Data {
+        guard let first = states.first else { return Data() }
+        guard let firstHeader = SerializedStateHeader(of: first) else {
+            fatalError("Invalid coverage state size: \(first.count) bytes")
+        }
+
+        for state in states {
+            guard let header = SerializedStateHeader(of: state),
+                header.numEdges == firstHeader.numEdges,
+                header.bitmapSize == firstHeader.bitmapSize,
+                state.count == firstHeader.stateSize
+            else {
+                fatalError(
+                    "Mismatched coverage state of \(state.count) bytes (expected \(firstHeader.stateSize) bytes with \(firstHeader.numEdges) edges)"
+                )
+            }
+        }
+
+        let headerSize = SerializedStateHeader.size
+        let bitmapByteCount = Int(firstHeader.bitmapSize)
+        var mergedVirginBits = [UInt8](repeating: 0xFF, count: bitmapByteCount)
+        var mergedCrashBits = [UInt8](repeating: 0xFF, count: bitmapByteCount)
+        for state in states {
+            state.withUnsafeBytes { (rawPtr: UnsafeRawBufferPointer) in
+                for i in 0..<bitmapByteCount {
+                    mergedVirginBits[i] &= rawPtr[headerSize + i]
+                    mergedCrashBits[i] &= rawPtr[headerSize + bitmapByteCount + i]
+                }
+            }
+        }
+
+        var foundEdges: UInt32 = 0
+        for byte in mergedVirginBits {
+            foundEdges += UInt32(8 - byte.nonzeroBitCount)
+        }
+        // In libcoverage, edges are 1-indexed and the 0th dummy edge is permanently cleared
+        // (set to 0 in virgin_bits). Exclude it here so foundEdges reflects valid edges.
+        if foundEdges > 0 {
+            foundEdges -= 1
+        }
+
+        var result = SerializedStateHeader(
+            numEdges: firstHeader.numEdges, bitmapSize: firstHeader.bitmapSize,
+            foundEdges: foundEdges
+        ).serialized()
+        result.append(contentsOf: mergedVirginBits)
+        result.append(contentsOf: mergedCrashBits)
+        return result
+    }
+
     public func exportState() -> Data {
-        var state = Data()
-        state.append(Data(bytes: &context.num_edges, count: 4))
-        state.append(Data(bytes: &context.bitmap_size, count: 4))
-        state.append(Data(bytes: &context.found_edges, count: 4))
+        precondition(isInitialized && !isShutDown)
+        var state = SerializedStateHeader(
+            numEdges: context.num_edges, bitmapSize: context.bitmap_size,
+            foundEdges: context.found_edges
+        ).serialized()
         state.append(context.virgin_bits, count: Int(context.bitmap_size))
         state.append(context.crash_bits, count: Int(context.bitmap_size))
         return state
@@ -284,32 +464,33 @@ public class ProgramCoverageEvaluator: ComponentBase, ProgramEvaluator {
 
     public func importState(_ state: Data) throws {
         assert(isInitialized)
-        let headerSize = 12  // 3 x 4 bytes: num_edges, bitmap_size, found_edges. See exportState() above
 
-        guard state.count == headerSize + Int(context.bitmap_size) * 2 else {
+        guard state.count == SerializedStateHeader.size + Int(context.bitmap_size) * 2,
+            let header = SerializedStateHeader(of: state)
+        else {
             throw FuzzilliError.evaluatorStateImportError(
                 "Cannot import coverage state as it has an unexpected size. Ensure all instances use the same build of the target"
             )
         }
 
-        let numEdges = state.withUnsafeBytes { $0.load(fromByteOffset: 0, as: UInt32.self) }
-        let bitmapSize = state.withUnsafeBytes { $0.load(fromByteOffset: 4, as: UInt32.self) }
-        let foundEdges = state.withUnsafeBytes { $0.load(fromByteOffset: 8, as: UInt32.self) }
-
-        guard bitmapSize == context.bitmap_size && numEdges == context.num_edges else {
+        guard header.bitmapSize == context.bitmap_size, header.numEdges == context.num_edges
+        else {
             throw FuzzilliError.evaluatorStateImportError(
                 "Cannot import coverage state due to different bitmap sizes. Ensure all instances use the same build of the target"
             )
         }
 
-        context.found_edges = foundEdges
+        context.found_edges = header.foundEdges
 
-        var start = state.startIndex + headerSize
-        state.copyBytes(to: context.virgin_bits, from: start..<start + Int(bitmapSize))
-        start += Int(bitmapSize)
-        state.copyBytes(to: context.crash_bits, from: start..<start + Int(bitmapSize))
+        let bitmapSize = Int(header.bitmapSize)
+        var start = state.startIndex + SerializedStateHeader.size
+        state.copyBytes(to: context.virgin_bits, from: start..<start + bitmapSize)
+        start += bitmapSize
+        state.copyBytes(to: context.crash_bits, from: start..<start + bitmapSize)
 
-        logger.info("Imported existing coverage state with \(foundEdges) edges already discovered")
+        logger.info(
+            "Imported existing coverage state with \(header.foundEdges) edges already discovered"
+        )
     }
 
     public func resetState() {

@@ -403,7 +403,7 @@ struct WasmFoundationTests {
                 b.type(of: exports)
                     == .object(
                         ofGroup: "_fuzz_WasmExports0", withProperties: ["iwg0", "iwg1", "wg0"],
-                        withMethods: ["w1", "w0"]))
+                        withMethods: ["wf1", "wf0"]))
 
             let outputFunc = b.createNamedVariable(forBuiltin: "output")
 
@@ -785,7 +785,7 @@ struct WasmFoundationTests {
                 wasmModule.addWasmFunction(with: [] => [.wasmRefJSString()]) {
                     function, _, args in
                     let str1 = function.wasmStringConstant("Hello, ")
-                    let str2 = function.wasmStringConstant("World!")
+                    let str2 = function.wasmStringConstant("World! ß🤯🙌🏿")
                     let result = function.wasmJSStringConcat(str1, str2)
                     return [result]
                 }
@@ -796,12 +796,33 @@ struct WasmFoundationTests {
 
             let res = b.callMethod(main, on: exports, withArgs: [])
 
-            let expected = b.loadString("Hello, World!")
+            let expected = b.loadString("Hello, World! ß🤯🙌🏿")
             let areEqual = b.compare(expected, with: res, using: .strictEqual)
             let outputFunc = b.createNamedVariable(forBuiltin: "output")
             b.callFunction(outputFunc, withArgs: [b.callMethod("toString", on: areEqual)])
         }
         testForOutput(program: jsProg, runner: runner, outputString: "true\n")
+    }
+
+    // The imported string constants are globals, too, so the defined globals come after them in the
+    // global index space.
+    @Test func testExportedGlobalWithStringConstants() throws {
+        let runner = JavaScriptExecutor()!
+        let jsProg = buildAndLiftProgram { b in
+            let module = b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [] => [.wasmRefJSString()]) { function, _, _ in
+                    [function.wasmStringConstant("Hello")]
+                }
+                wasmModule.addGlobal(wasmGlobal: .wasmi32(42), isMutable: false)
+            }
+
+            let exports = module.loadExports()
+            let global = b.getProperty(
+                WasmModuleInterface.exportName(of: .global, index: 0, isImport: false), of: exports)
+            let outputFunc = b.createNamedVariable(forBuiltin: "output")
+            b.callFunction(outputFunc, withArgs: [b.getProperty("value", of: global)])
+        }
+        testForOutput(program: jsProg, runner: runner, outputString: "42\n")
     }
 
     @Test func testImports() throws {
@@ -984,15 +1005,15 @@ struct WasmFoundationTests {
 
             let exports = module.loadExports()
 
-            let out = b.callMethod("w0", on: exports, withArgs: [b.loadBigInt(10)])
+            let out = b.callMethod("wf0", on: exports, withArgs: [b.loadBigInt(10)])
             b.callFunction(outputFunc, withArgs: [b.callMethod("toString", on: out)])
 
-            b.callMethod("w1", on: exports, withArgs: [b.loadBigInt(20)])
+            b.callMethod("wf1", on: exports, withArgs: [b.loadBigInt(20)])
 
-            let outLoop = b.callMethod("w2", on: exports, withArgs: [])
+            let outLoop = b.callMethod("wf2", on: exports, withArgs: [])
             b.callFunction(outputFunc, withArgs: [outLoop])
 
-            let outCatchReassign = b.callMethod("w3", on: exports, withArgs: [])
+            let outCatchReassign = b.callMethod("wf3", on: exports, withArgs: [])
             b.callFunction(outputFunc, withArgs: [outCatchReassign])
 
             let prog = b.finalize()
@@ -1053,7 +1074,7 @@ struct WasmFoundationTests {
             let out = b.callMethod(module.getExportedMethod(at: 2), on: exports)
 
             let nameOfExportedGlobals = ["iwg0", "wg0"]
-            let nameOfExportedFunctions = ["w0", "w1", "w2"]
+            let nameOfExportedFunctions = ["wf0", "wf1", "wf2"]
 
             #expect(
                 b.type(of: exports)
@@ -1575,9 +1596,9 @@ struct WasmFoundationTests {
                 b.type(of: exports)
                     == .object(
                         ofGroup: "_fuzz_WasmExports0", withProperties: ["wt0"],
-                        withMethods: ["w0", "iw0"]))
+                        withMethods: ["wf0", "iwf0"]))
 
-            let importedFunction = b.getProperty("iw0", of: exports)
+            let importedFunction = b.getProperty("iwf0", of: exports)
 
             #expect(b.type(of: importedFunction) == .function([] => .bigint))
 
@@ -4555,6 +4576,390 @@ struct WasmFoundationTests {
                         }
                     }, "(3729|10641),5522,11123,9564"
                 ),
+                // Test v128.not
+                (
+                    { wasmModule in
+                        let returnType = (0..<16).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(value: [
+                                0, 255, 1, 128, 0xAA, 0x55, 0, 255, 1, 128, 0xAA, 0x55, 0, 255, 1,
+                                128,
+                            ])
+                            let result = function.wasmSimd128IntegerUnOp(
+                                varA, WasmSimd128Shape.i8x16, WasmSimd128IntegerUnOpKind.not)
+                            return (0..<16).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I8x16U, result, $0)
+                            }
+                        }
+                    }, "255,0,254,127,85,170,255,0,254,127,85,170,255,0,254,127"
+                ),
+                // Test v128.any_true positive
+                (
+                    { wasmModule in
+                        let returnType = (0..<2).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(value: [
+                                0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            ])
+                            let result = function.wasmSimd128IntegerUnOp(
+                                varA, WasmSimd128Shape.i8x16, WasmSimd128IntegerUnOpKind.any_true)
+                            return [result, result]
+                        }
+                    }, "1,1"
+                ),
+                // Test v128.any_true negative
+                (
+                    { wasmModule in
+                        let returnType = (0..<2).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(value: Array(repeating: 0, count: 16))
+                            let result = function.wasmSimd128IntegerUnOp(
+                                varA, WasmSimd128Shape.i8x16, WasmSimd128IntegerUnOpKind.any_true)
+                            return [result, result]
+                        }
+                    }, "0,0"
+                ),
+                // Test i32x4.trunc_sat_f32x4_s
+                (
+                    { wasmModule in
+                        let returnType = (0..<4).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: floatToByteArray([
+                                    0.0 / 0.0, 1.5, -2.5, Float.greatestFiniteMagnitude,
+                                ]))
+                            let result = function.wasmSimd128IntegerUnOp(
+                                varA, WasmSimd128Shape.i32x4,
+                                WasmSimd128IntegerUnOpKind.trunc_sat_f32x4_s)
+                            return (0..<4).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I32x4, result, $0)
+                            }
+                        }
+                    }, "0,1,-2,2147483647"
+                ),
+                // Test i32x4.trunc_sat_f32x4_u
+                (
+                    { wasmModule in
+                        let returnType = (0..<4).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: floatToByteArray([
+                                    0.0 / 0.0, 1.5, -2.5, Float.greatestFiniteMagnitude,
+                                ]))
+                            let result = function.wasmSimd128IntegerUnOp(
+                                varA, WasmSimd128Shape.i32x4,
+                                WasmSimd128IntegerUnOpKind.trunc_sat_f32x4_u)
+                            return (0..<4).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I32x4, result, $0)
+                            }
+                        }
+                    }, "0,1,0,-1"
+                ),
+                // Test i32x4.trunc_sat_f64x2_s_zero
+                (
+                    { wasmModule in
+                        let returnType = (0..<4).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: doubleToByteArray([
+                                    -3.5, Double.greatestFiniteMagnitude,
+                                ]))
+                            let result = function.wasmSimd128IntegerUnOp(
+                                varA, WasmSimd128Shape.i32x4,
+                                WasmSimd128IntegerUnOpKind.trunc_sat_f64x2_s_zero)
+                            return (0..<4).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I32x4, result, $0)
+                            }
+                        }
+                    }, "-3,2147483647,0,0"
+                ),
+                // Test i32x4.trunc_sat_f64x2_u_zero
+                (
+                    { wasmModule in
+                        let returnType = (0..<4).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(value: doubleToByteArray([-3.5, 7.6]))
+                            let result = function.wasmSimd128IntegerUnOp(
+                                varA, WasmSimd128Shape.i32x4,
+                                WasmSimd128IntegerUnOpKind.trunc_sat_f64x2_u_zero)
+                            return (0..<4).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I32x4, result, $0)
+                            }
+                        }
+                    }, "0,7,0,0"
+                ),
+                // Test i8x16.swizzle
+                (
+                    { wasmModule in
+                        let returnType = (0..<16).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(value: [
+                                10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+                                160,
+                            ])
+                            let varB = function.constSimd128(value: [
+                                15, 0, 16, 255, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                            ])
+                            let result = function.wasmSimd128IntegerBinOp(
+                                varA, varB, WasmSimd128Shape.i8x16,
+                                WasmSimd128IntegerBinOpKind.swizzle)
+                            return (0..<16).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I8x16U, result, $0)
+                            }
+                        }
+                    }, "160,10,0,0,20,30,40,50,60,70,80,90,100,110,120,130"
+                ),
+                // Test v128.and
+                (
+                    { wasmModule in
+                        let returnType = (0..<16).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: Array(repeating: UInt8(0b11001100), count: 16))
+                            let varB = function.constSimd128(
+                                value: Array(repeating: UInt8(0b10101010), count: 16))
+                            let result = function.wasmSimd128IntegerBinOp(
+                                varA, varB, WasmSimd128Shape.i8x16,
+                                WasmSimd128IntegerBinOpKind.and)
+                            return (0..<16).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I8x16U, result, $0)
+                            }
+                        }
+                    }, "136,136,136,136,136,136,136,136,136,136,136,136,136,136,136,136"
+                ),
+                // Test v128.andnot
+                (
+                    { wasmModule in
+                        let returnType = (0..<16).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: Array(repeating: UInt8(0b11001100), count: 16))
+                            let varB = function.constSimd128(
+                                value: Array(repeating: UInt8(0b10101010), count: 16))
+                            let result = function.wasmSimd128IntegerBinOp(
+                                varA, varB, WasmSimd128Shape.i8x16,
+                                WasmSimd128IntegerBinOpKind.andnot)
+                            return (0..<16).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I8x16U, result, $0)
+                            }
+                        }
+                    }, "68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68"
+                ),
+                // Test v128.or
+                (
+                    { wasmModule in
+                        let returnType = (0..<16).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: Array(repeating: UInt8(0b11001100), count: 16))
+                            let varB = function.constSimd128(
+                                value: Array(repeating: UInt8(0b10101010), count: 16))
+                            let result = function.wasmSimd128IntegerBinOp(
+                                varA, varB, WasmSimd128Shape.i8x16,
+                                WasmSimd128IntegerBinOpKind.or)
+                            return (0..<16).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I8x16U, result, $0)
+                            }
+                        }
+                    }, "238,238,238,238,238,238,238,238,238,238,238,238,238,238,238,238"
+                ),
+                // Test v128.xor
+                (
+                    { wasmModule in
+                        let returnType = (0..<16).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: Array(repeating: UInt8(0b11001100), count: 16))
+                            let varB = function.constSimd128(
+                                value: Array(repeating: UInt8(0b10101010), count: 16))
+                            let result = function.wasmSimd128IntegerBinOp(
+                                varA, varB, WasmSimd128Shape.i8x16,
+                                WasmSimd128IntegerBinOpKind.xor)
+                            return (0..<16).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I8x16U, result, $0)
+                            }
+                        }
+                    }, "102,102,102,102,102,102,102,102,102,102,102,102,102,102,102,102"
+                ),
+                // Test v128.bitselect
+                (
+                    { wasmModule in
+                        let returnType = (0..<16).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: Array(repeating: UInt8(0xF0), count: 16))
+                            let varB = function.constSimd128(
+                                value: Array(repeating: UInt8(0x0F), count: 16))
+                            let varC = function.constSimd128(
+                                value: Array(repeating: UInt8(0xFF), count: 8)
+                                    + Array(repeating: UInt8(0x00), count: 8))
+                            let result = function.wasmSimd128IntegerTernaryOp(
+                                varA, varB, varC, WasmSimd128Shape.i8x16,
+                                WasmSimd128IntegerTernaryOpKind.bitselect)
+                            return (0..<16).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I8x16U, result, $0)
+                            }
+                        }
+                    }, "240,240,240,240,240,240,240,240,15,15,15,15,15,15,15,15"
+                ),
+                // Test f32x4.demote_f64x2_zero
+                (
+                    { wasmModule in
+                        let returnType = (0..<4).map { _ in ILType.wasmf32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: doubleToByteArray([1.5, -2.25]))
+                            let result = function.wasmSimd128FloatUnOp(
+                                varA, WasmSimd128Shape.f32x4,
+                                WasmSimd128FloatUnOpKind.demote_f64x2_zero)
+                            return (0..<4).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.F32x4, result, $0)
+                            }
+                        }
+                    }, "1.50,-2.25,0,0"
+                ),
+                // Test f32x4.convert_i32x4_s
+                (
+                    { wasmModule in
+                        let returnType = (0..<4).map { _ in ILType.wasmf32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: uint16ArrayToByteArray([
+                                    1, 0, UInt16(bitPattern: -2), UInt16(bitPattern: -1), 0, 0, 4,
+                                    0,
+                                ]))
+                            let result = function.wasmSimd128FloatUnOp(
+                                varA, WasmSimd128Shape.f32x4,
+                                WasmSimd128FloatUnOpKind.convert_i32x4_s)
+                            return (0..<4).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.F32x4, result, $0)
+                            }
+                        }
+                    }, "1,-2,0,4"
+                ),
+                // Test f32x4.convert_i32x4_u
+                (
+                    { wasmModule in
+                        let returnType = (0..<4).map { _ in ILType.wasmf32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: uint16ArrayToByteArray([1, 0, 65535, 65535, 0, 0, 4, 0]))
+                            let result = function.wasmSimd128FloatUnOp(
+                                varA, WasmSimd128Shape.f32x4,
+                                WasmSimd128FloatUnOpKind.convert_i32x4_u)
+                            return (0..<4).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.F32x4, result, $0)
+                            }
+                        }
+                    }, "1,4294967296,0,4"
+                ),
+                // Test f64x2.promote_low_f32x4
+                (
+                    { wasmModule in
+                        let returnType = (0..<2).map { _ in ILType.wasmf64 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: floatToByteArray([1.5, -2.25, 9.0, 10.0]))
+                            let result = function.wasmSimd128FloatUnOp(
+                                varA, WasmSimd128Shape.f64x2,
+                                WasmSimd128FloatUnOpKind.promote_low_f32x4)
+                            return (0..<2).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.F64x2, result, $0)
+                            }
+                        }
+                    }, "1.50,-2.25"
+                ),
+                // Test f64x2.convert_low_i32x4_s
+                (
+                    { wasmModule in
+                        let returnType = (0..<2).map { _ in ILType.wasmf64 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: uint16ArrayToByteArray([
+                                    3, 0, UInt16(bitPattern: -5), UInt16(bitPattern: -1), 9, 0, 10,
+                                    0,
+                                ]))
+                            let result = function.wasmSimd128FloatUnOp(
+                                varA, WasmSimd128Shape.f64x2,
+                                WasmSimd128FloatUnOpKind.convert_low_i32x4_s)
+                            return (0..<2).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.F64x2, result, $0)
+                            }
+                        }
+                    }, "3,-5"
+                ),
+                // Test f64x2.convert_low_i32x4_u
+                (
+                    { wasmModule in
+                        let returnType = (0..<2).map { _ in ILType.wasmf64 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: uint16ArrayToByteArray([3, 0, 65535, 65535, 9, 0, 10, 0]))
+                            let result = function.wasmSimd128FloatUnOp(
+                                varA, WasmSimd128Shape.f64x2,
+                                WasmSimd128FloatUnOpKind.convert_low_i32x4_u)
+                            return (0..<2).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.F64x2, result, $0)
+                            }
+                        }
+                    }, "3,4294967295"
+                ),
+                // Test i8x16.shuffle
+                (
+                    { wasmModule in
+                        let returnType = (0..<16).map { _ in ILType.wasmi32 }
+                        wasmModule.addWasmFunction(with: [] => returnType) {
+                            function, label, args in
+                            let varA = function.constSimd128(
+                                value: (0..<16).map { UInt8($0) })
+                            let varB = function.constSimd128(
+                                value: (100..<116).map { UInt8($0) })
+                            let result = function.wasmSimdShuffle(
+                                varA, varB,
+                                [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23])
+                            return (0..<16).map {
+                                function.wasmSimdExtractLane(
+                                    kind: WasmSimdExtractLane.Kind.I8x16U, result, $0)
+                            }
+                        }
+                    }, "0,100,1,101,2,102,3,103,4,104,5,105,6,106,7,107"
+                ),
             ]
 
             let module = b.buildWasmModule { wasmModule in
@@ -6072,7 +6477,7 @@ struct WasmFoundationTests {
                 }
             }
 
-            let throwFct = b.getProperty("w0", of: moduleThrow.loadExports())
+            let throwFct = b.getProperty("wf0", of: moduleThrow.loadExports())
             #expect(b.type(of: throwFct) == .function([.integer] => .nullish))
             let wasmTagExported = b.getProperty("wex0", of: moduleThrow.loadExports())
             // The re-exported tag is prefixed with the `i` for `imported`.
@@ -6108,7 +6513,7 @@ struct WasmFoundationTests {
                 }
             }
 
-            let catchFct = b.getProperty("w0", of: moduleCatch.loadExports())
+            let catchFct = b.getProperty("wf0", of: moduleCatch.loadExports())
             let result = b.callFunction(catchFct, withArgs: [throwFct])
             b.callFunction(outputFunc, withArgs: [b.callMethod("toString", on: result)])
 
@@ -6116,6 +6521,60 @@ struct WasmFoundationTests {
             return fuzzer.lifter.lift(prog)
         }
         testForOutput(program: jsProg, runner: runner, outputString: "42\n")
+    }
+
+    @Test func testImportedTagWithWasmGCTypeParameter() throws {
+        let runner = JavaScriptExecutor()!
+        let jsProg = buildAndLiftProgram { b in
+            let outputFunc = b.createNamedVariable(forBuiltin: "output")
+
+            let structType = b.wasmDefineTypeGroup {
+                [b.wasmDefineStructType(fields: [.init(type: .wasmi32, mutability: false)])]
+            }[0]
+            let structRefType = b.type(of: structType).wasmTypeDefinition!.getReferenceTypeTo(
+                nullability: true)
+
+            let moduleDefineTag = b.buildWasmModule { wasmModule in
+                let sig = b.wasmDefineAdHocSignatureType(
+                    signature: [structRefType] => [], indexTypes: [structType])
+                let tag = wasmModule.addTag(signature: sig)
+                wasmModule.addWasmFunction(with: [] => []) { function, _, _ in
+                    let nullStruct = function.wasmRefNull(typeDef: structType)
+                    function.WasmBuildThrow(tag: tag, inputs: [nullStruct])
+                    return []
+                }
+            }
+
+            let exports = moduleDefineTag.loadExports()
+            let exportedTag = b.getProperty("wex0", of: exports)
+            let throwFct = b.getProperty("wf0", of: exports)
+
+            // Catch the imported tag in a second module using a `try_table` that branches to an
+            // `anyref` block label without directly referencing `structType` in the second module,
+            // verifying that `WasmLifter` registers the tag parameter's WasmGC type group.
+            let moduleCatchTag = b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [] => [.wasmAnyRef()]) { function, _, _ in
+                    let caughtRef = function.wasmBuildBlockWithResults(
+                        with: [] => [.wasmAnyRef()], args: []
+                    ) { blockLabel, _ in
+                        function.wasmBuildTryTable(
+                            with: [] => [], args: [exportedTag, blockLabel], catches: [.NoRef]
+                        ) { _, _ in
+                            function.wasmJsCall(
+                                function: throwFct, withArgs: [], withWasmSignature: [] => [])
+                            return []
+                        }
+                        return [function.wasmRefNull(type: .wasmAnyRef())]
+                    }
+                    return caughtRef
+                }
+            }
+
+            let catchFct = b.getProperty("wf0", of: moduleCatchTag.loadExports())
+            b.callFunction(catchFct)
+            b.callFunction(outputFunc, withArgs: [b.loadString("caught")])
+        }
+        testForOutput(program: jsProg, runner: runner, outputString: "caught\n")
     }
 
     // Test that defining a Wasm tag in JS with all supported abstract ref types does not fail.
@@ -6445,12 +6904,12 @@ struct WasmFoundationTests {
             }
 
             let exportsA = moduleA.loadExports()
-            let reexportedJSFct = b.getProperty("iw0", of: exportsA)
+            let reexportedJSFct = b.getProperty("iwf0", of: exportsA)
             // Test that the type system knows about the re-exported function, so that it is
             // discoverable by code generators.
             #expect(
                 b.type(of: exportsA).Is(
-                    .object(ofGroup: nil, withProperties: [], withMethods: ["w0", "iw0"])))
+                    .object(ofGroup: nil, withProperties: [], withMethods: ["wf0", "iwf0"])))
             #expect(b.type(of: reexportedJSFct).Is(.function([] => .bigint)))
 
             let moduleB = b.buildWasmModule { wasmModule in
@@ -6465,9 +6924,9 @@ struct WasmFoundationTests {
             let exportsB = moduleB.loadExports()
 
             let outputFunc = b.createNamedVariable(forBuiltin: "output")
-            let wasmOutA = b.callMethod("iw0", on: exportsA, withArgs: [])
+            let wasmOutA = b.callMethod("iwf0", on: exportsA, withArgs: [])
             b.callFunction(outputFunc, withArgs: [b.callMethod("toString", on: wasmOutA)])
-            let wasmOutB = b.callMethod("w0", on: exportsB)
+            let wasmOutB = b.callMethod("wf0", on: exportsB)
             b.callFunction(outputFunc, withArgs: [b.callMethod("toString", on: wasmOutB)])
 
             let prog = b.finalize()
@@ -6493,19 +6952,19 @@ struct WasmFoundationTests {
 
             let module = b.buildWasmModule { wasmModule in
                 wasmModule.addWasmFunction(with: [] => []) { function, _, _ in
-                    // Imports iw0.
+                    // Imports iwf0.
                     function.wasmJsCall(
                         function: identity, withArgs: [function.consti32(1)],
                         withWasmSignature: [.wasmi32] => [])
-                    // Imports iw1.
+                    // Imports iwf1.
                     function.wasmJsCall(
                         function: identity, withArgs: [function.consti64(2)],
                         withWasmSignature: [.wasmi64] => [.wasmi64])
-                    // Uses iw0 again.
+                    // Uses iwf0 again.
                     function.wasmJsCall(
                         function: identity, withArgs: [function.consti32(3)],
                         withWasmSignature: [.wasmi32] => [])
-                    // Imports iw2.
+                    // Imports iwf2.
                     function.wasmJsCall(
                         function: makeObject, withArgs: [], withWasmSignature: [] => [.wasmi32])
                     return []
@@ -6526,12 +6985,67 @@ struct WasmFoundationTests {
             // The re-exported functions convert their arguments and results according to the
             // signature of the import.
             let outputFunc = b.createNamedVariable(forBuiltin: "output")
-            let bigint = b.callMethod("iw1", on: exports, withArgs: [b.loadBigInt(42)])
+            let bigint = b.callMethod("iwf1", on: exports, withArgs: [b.loadBigInt(42)])
             b.callFunction(outputFunc, withArgs: [b.typeof(bigint)])
             expectedOutput += "bigint\n"
-            let integer = b.callMethod("iw2", on: exports)
+            let integer = b.callMethod("iwf2", on: exports)
             b.callFunction(outputFunc, withArgs: [integer])
             expectedOutput += "0\n"
+        }
+
+        testForOutput(program: jsProg, runner: runner, outputString: expectedOutput)
+    }
+
+    @Test func testImportingFunctionWithWidenedType() throws {
+        let runner = JavaScriptExecutor()!
+        var expectedOutput = ""
+
+        let jsProg = buildAndLiftProgram(withLiftingOptions: .includeComments) { b in
+            let fn = b.buildPlainFunction(with: .parameters(n: 1)) { args in
+                b.doReturn(b.binary(args[0], b.loadInt(1), with: .Add))
+            }
+            let asyncFn = b.buildAsyncFunction(with: .parameters(n: 1)) { args in
+                b.doReturn(args[0])
+            }
+            b.buildIfElse(
+                b.loadBool(false),
+                ifBody: {
+                    let suspending = b.wrapSuspending(function: asyncFn)
+                    b.reassign(variable: fn, value: suspending)
+                },
+                elseBody: {})
+            // Merging .function() and WasmSuspendingObject widens the static type so it is neither
+            // a subtype of .function() nor of WasmSuspendingObject.
+            #expect(!b.type(of: fn).Is(.function()))
+            #expect(!b.type(of: fn).Is(.object(ofGroup: "WasmSuspendingObject")))
+
+            let module = b.buildWasmModule { wasmModule in
+                let signature = wasmModule.wasmDefineAdHocSignatureType(
+                    signature: [.wasmi32] => [.wasmi32])
+                let table = b.emit(
+                    WasmDefineTable(
+                        elementType: .wasmFuncRef(), limits: Limits(min: 1),
+                        initializedSlotCount: 1, isTable64: false),
+                    withInputs: [fn, signature]
+                ).output
+                wasmModule.addWasmFunction(with: [.wasmi32] => [.wasmi32]) { function, _, args in
+                    let direct = b.emit(
+                        WasmJsCall(parameterCount: 1, outputCount: 1),
+                        withInputs: [signature, fn, args[0]]
+                    ).output
+                    return function.wasmCallIndirect(
+                        signatureDef: signature, table: table, functionArgs: [direct],
+                        tableIndex: function.consti32(0))
+                }
+            }
+
+            let exports = module.loadExports()
+            expectedOutput += outputExportNames(of: exports, using: b)
+
+            let outputFunc = b.createNamedVariable(forBuiltin: "output")
+            let res = b.callMethod("wf0", on: exports, withArgs: [b.loadInt(40)])
+            b.callFunction(outputFunc, withArgs: [res])
+            expectedOutput += "42\n"
         }
 
         testForOutput(program: jsProg, runner: runner, outputString: expectedOutput)

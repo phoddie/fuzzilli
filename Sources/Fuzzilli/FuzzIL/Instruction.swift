@@ -1199,6 +1199,10 @@ extension Instruction: ProtobufConvertible {
                 $0.beginCodeString = Fuzzilli_Protobuf_BeginCodeString()
             case .endCodeString:
                 $0.endCodeString = Fuzzilli_Protobuf_EndCodeString()
+            case .beginRealmCodeString:
+                $0.beginRealmCodeString = Fuzzilli_Protobuf_BeginRealmCodeString()
+            case .endRealmCodeString:
+                $0.endRealmCodeString = Fuzzilli_Protobuf_EndRealmCodeString()
             case .beginBlockStatement:
                 $0.beginBlockStatement = Fuzzilli_Protobuf_BeginBlockStatement()
             case .endBlockStatement:
@@ -1414,6 +1418,8 @@ extension Instruction: ProtobufConvertible {
                 $0.wasmStringConstant = Fuzzilli_Protobuf_WasmStringConstant.with {
                     $0.value = op.value
                 }
+            case .wasmJSPrototypesConfigureAll(_):
+                $0.wasmJsprototypesConfigureAll = Fuzzilli_Protobuf_WasmJSPrototypesConfigureAll()
             case .wasmTruncatef32Toi32(let op):
                 $0.wasmTruncatef32Toi32 = Fuzzilli_Protobuf_WasmTruncatef32Toi32.with {
                     $0.isSigned = op.isSigned
@@ -1741,6 +1747,10 @@ extension Instruction: ProtobufConvertible {
                 $0.constSimd128 = Fuzzilli_Protobuf_ConstSimd128.with {
                     $0.value = op.value.map { UInt32($0) }
                 }
+            case .wasmSimdShuffle(let op):
+                $0.wasmSimdShuffle = Fuzzilli_Protobuf_WasmSimdShuffle.with {
+                    $0.value = op.value.map { UInt32($0) }
+                }
             case .wasmSimd128IntegerUnOp(let op):
                 $0.wasmSimd128IntegerUnOp = Fuzzilli_Protobuf_WasmSimd128IntegerUnOp.with {
                     $0.shape = UInt32(op.shape.rawValue)
@@ -1856,6 +1866,8 @@ extension Instruction: ProtobufConvertible {
                     Fuzzilli_Protobuf_WasmDefineForwardOrSelfReference()
             case .wasmResolveForwardReference(_):
                 $0.wasmResolveForwardReference = Fuzzilli_Protobuf_WasmResolveForwardReference()
+            case .wasmArrayNew(_):
+                $0.wasmArrayNew = Fuzzilli_Protobuf_WasmArrayNew()
             case .wasmArrayNewFixed(_):
                 $0.wasmArrayNewFixed = Fuzzilli_Protobuf_WasmArrayNewFixed()
             case .wasmArrayNewDefault(_):
@@ -1872,6 +1884,10 @@ extension Instruction: ProtobufConvertible {
                 }
             case .wasmArraySet(_):
                 $0.wasmArraySet = Fuzzilli_Protobuf_WasmArraySet()
+            case .wasmArrayInitData(_):
+                $0.wasmArrayInitData = Fuzzilli_Protobuf_WasmArrayInitData()
+            case .wasmArrayInitElem(_):
+                $0.wasmArrayInitElem = Fuzzilli_Protobuf_WasmArrayInitElem()
             case .wasmStructNewDefault(_):
                 $0.wasmStructNewDefault = Fuzzilli_Protobuf_WasmStructNewDefault()
             case .wasmStructNew(_):
@@ -2669,6 +2685,10 @@ extension Instruction: ProtobufConvertible {
             op = BeginCodeString()
         case .endCodeString:
             op = EndCodeString()
+        case .beginRealmCodeString:
+            op = BeginRealmCodeString()
+        case .endRealmCodeString:
+            op = EndRealmCodeString()
         case .beginBlockStatement:
             op = BeginBlockStatement()
         case .endBlockStatement:
@@ -2845,6 +2865,8 @@ extension Instruction: ProtobufConvertible {
             op = WasmJSStringCompare()
         case .wasmStringConstant(let p):
             op = WasmStringConstant(value: p.value)
+        case .wasmJsprototypesConfigureAll(_):
+            op = WasmJSPrototypesConfigureAll()
         case .wasmTruncatef32Toi32(let p):
             op = WasmTruncatef32Toi32(isSigned: p.isSigned)
         case .wasmTruncatef64Toi32(let p):
@@ -3057,6 +3079,8 @@ extension Instruction: ProtobufConvertible {
             op = WasmSelect()
         case .constSimd128(let p):
             op = ConstSimd128(value: p.value.map { UInt8($0) })
+        case .wasmSimdShuffle(let p):
+            op = WasmSimdShuffle(value: p.value.map { UInt8($0) })
         case .wasmSimd128IntegerUnOp(let p):
             let shape = WasmSimd128Shape(rawValue: UInt8(p.shape))!
             let unOpKind = WasmSimd128IntegerUnOpKind(rawValue: Int(p.unaryOperator))!
@@ -3146,6 +3170,8 @@ extension Instruction: ProtobufConvertible {
             op = WasmDefineForwardOrSelfReference()
         case .wasmResolveForwardReference(_):
             op = WasmResolveForwardReference()
+        case .wasmArrayNew(_):
+            op = WasmArrayNew()
         case .wasmArrayNewFixed(_):
             op = WasmArrayNewFixed(size: inouts.count - 2)
         case .wasmArrayNewDefault(_):
@@ -3160,6 +3186,10 @@ extension Instruction: ProtobufConvertible {
             op = WasmArrayGet(isSigned: p.isSigned)
         case .wasmArraySet(_):
             op = WasmArraySet()
+        case .wasmArrayInitData(_):
+            op = WasmArrayInitData()
+        case .wasmArrayInitElem(_):
+            op = WasmArrayInitElem()
         case .wasmStructNew(_):
             op = WasmStructNew(fieldCount: inouts.count - 2)
         case .wasmStructNewDefault(_):

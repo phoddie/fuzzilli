@@ -101,6 +101,73 @@ class TestAspects: ProgramAspects {
         }
     }
 
+    @Test func testCorpusSizeReflectsCurrentCorpus() {
+        let fuzzer = makeMockFuzzer(config: Configuration(logLevel: .error))
+
+        fuzzer.sync {
+            let stats = Statistics()
+            stats.initialize(with: fuzzer)
+
+            // Simulate a bulk state synchronization: the programs are added to the corpus directly,
+            // without dispatching any events. The reported corpus size must still be up to date.
+            let initialCorpusSize = fuzzer.corpus.size
+            #expect(stats.compute().avgCorpusSize == Double(initialCorpusSize))
+            for i in 0..<3 {
+                let b = fuzzer.makeBuilder()
+                b.loadInt(Int64(i))
+                fuzzer.corpus.add(b.finalize(), ProgramAspects(outcome: .succeeded))
+            }
+            #expect(stats.compute().avgCorpusSize == Double(initialCorpusSize + 3))
+        }
+    }
+
+    @Test func testNodesWithoutStatisticsAreExcludedFromAverages() {
+        let fuzzer = makeMockFuzzer(config: Configuration(logLevel: .error))
+
+        fuzzer.sync {
+            let stats = Statistics()
+            stats.initialize(with: fuzzer)
+            for i in 0..<10 {
+                let b = fuzzer.makeBuilder()
+                b.loadInt(Int64(i))
+                fuzzer.corpus.add(b.finalize(), ProgramAspects(outcome: .succeeded))
+            }
+            let corpusSize = Double(fuzzer.corpus.size)
+
+            // Two child nodes connect, but only one of them has sent its statistics so far.
+            let reportingChild = UUID()
+            let pendingChild = UUID()
+            fuzzer.dispatchEvent(fuzzer.events.ChildNodeConnected, data: reportingChild)
+            fuzzer.dispatchEvent(fuzzer.events.ChildNodeConnected, data: pendingChild)
+            stats.importData(
+                Fuzzilli_Protobuf_Statistics.with {
+                    $0.avgCorpusSize = corpusSize
+                    $0.totalExecs = 42
+                }, from: reportingChild)
+
+            // The pending child doesn't distort the averages.
+            var data = stats.compute()
+            #expect(data.numChildNodes == 1)
+            #expect(data.avgCorpusSize == corpusSize)
+            #expect(data.totalExecs == 42)
+
+            // Once it has sent its statistics, it is taken into account.
+            stats.importData(
+                Fuzzilli_Protobuf_Statistics.with { $0.avgCorpusSize = 0 }, from: pendingChild)
+            data = stats.compute()
+            #expect(data.numChildNodes == 2)
+            #expect(data.avgCorpusSize == corpusSize * 2 / 3)
+
+            // A pending child that disconnects again is simply dropped.
+            let disconnectingChild = UUID()
+            fuzzer.dispatchEvent(fuzzer.events.ChildNodeConnected, data: disconnectingChild)
+            fuzzer.dispatchEvent(fuzzer.events.ChildNodeDisconnected, data: disconnectingChild)
+            data = stats.compute()
+            #expect(data.numChildNodes == 2)
+            #expect(data.avgCorpusSize == corpusSize * 2 / 3)
+        }
+    }
+
     @Test func testCorpusImportUninterestingCounter() {
         let liveTestConfig = Configuration(logLevel: .error, enableInspection: true)
         let fuzzer = makeMockFuzzer(config: liveTestConfig)
@@ -108,29 +175,29 @@ class TestAspects: ProgramAspects {
         fuzzer.sync {
             let b = fuzzer.makeBuilder()
             let prog = b.finalize()
-            var job = Fuzzer.CorpusImportJob(
+            let job = Fuzzer.CorpusImportJob(
                 corpus: [prog], mode: .interestingOnly(shouldMinimize: false))
 
-            #expect(job.numberOfProgramsNotImportedBecauseUninteresting == 0)
-            #expect(job.numberOfProgramsThatExecutedSuccessfullyDuringImport == 0)
+            #expect(job.statistics.numberOfProgramsNotImportedBecauseUninteresting == 0)
+            #expect(job.statistics.numberOfProgramsThatExecutedSuccessfullyDuringImport == 0)
 
             // Test failed with succeeded outcome (uninteresting)
             job.notifyImportOutcome(.failed(.succeeded), fixupAttempts: 0)
-            #expect(job.numberOfProgramsNotImportedBecauseUninteresting == 1)
-            #expect(job.numberOfProgramsThatExecutedSuccessfullyDuringImport == 1)
+            #expect(job.statistics.numberOfProgramsNotImportedBecauseUninteresting == 1)
+            #expect(job.statistics.numberOfProgramsThatExecutedSuccessfullyDuringImport == 1)
 
             // Test other outcomes (should not increment the uninteresting counter)
             job.notifyImportOutcome(.imported, fixupAttempts: 0)
-            #expect(job.numberOfProgramsNotImportedBecauseUninteresting == 1)
-            #expect(job.numberOfProgramsThatExecutedSuccessfullyDuringImport == 2)
+            #expect(job.statistics.numberOfProgramsNotImportedBecauseUninteresting == 1)
+            #expect(job.statistics.numberOfProgramsThatExecutedSuccessfullyDuringImport == 2)
 
             job.notifyImportOutcome(.dropped, fixupAttempts: 0)
-            #expect(job.numberOfProgramsNotImportedBecauseUninteresting == 1)
-            #expect(job.numberOfProgramsThatExecutedSuccessfullyDuringImport == 3)
+            #expect(job.statistics.numberOfProgramsNotImportedBecauseUninteresting == 1)
+            #expect(job.statistics.numberOfProgramsThatExecutedSuccessfullyDuringImport == 3)
 
             job.notifyImportOutcome(.failed(.failed(1)), fixupAttempts: 0)
-            #expect(job.numberOfProgramsNotImportedBecauseUninteresting == 1)
-            #expect(job.numberOfProgramsThatExecutedSuccessfullyDuringImport == 3)
+            #expect(job.statistics.numberOfProgramsNotImportedBecauseUninteresting == 1)
+            #expect(job.statistics.numberOfProgramsThatExecutedSuccessfullyDuringImport == 3)
         }
     }
 
@@ -178,11 +245,12 @@ class TestAspects: ProgramAspects {
     }
 
     @Test func testAspectIntersectionNilTracking() {
-        class NilIntersectionEvaluator: MockEvaluator {
+        class ConfigurableIntersectionEvaluator: MockEvaluator {
+            var shouldReturnNil = true
             override func computeAspectIntersection(
                 of program: Program, with aspects: ProgramAspects
             ) -> ProgramAspects? {
-                return nil
+                return shouldReturnNil ? nil : aspects
             }
         }
 
@@ -190,7 +258,7 @@ class TestAspects: ProgramAspects {
             logLevel: .error,
             enableInspection: true
         )
-        let evaluator = NilIntersectionEvaluator()
+        let evaluator = ConfigurableIntersectionEvaluator()
         let fuzzer = makeMockFuzzer(config: liveTestConfig, evaluator: evaluator)
 
         fuzzer.sync {
@@ -205,16 +273,49 @@ class TestAspects: ProgramAspects {
                 corpus: [prog], mode: .interestingOnly(shouldMinimize: false))
             fuzzer.setCorpusImportJobForTesting(job)
 
-            #expect(stats.compute().aspectIntersectionNilCount == 0)
+            var computed = stats.compute()
+            #expect(computed.maybeInterestingSamples == 0)
+            #expect(computed.aspectIntersectionNilCount == 0)
+            #expect(computed.aspectIntersectionNilRate == 0.0)
 
             let initialAspects = TestAspects(outcome: .succeeded, count: 5)
-            let result = fuzzer.processMaybeInteresting(
+            let result1 = fuzzer.processMaybeInteresting(
                 prog, havingAspects: initialAspects,
                 origin: .corpusImport(mode: .interestingOnly(shouldMinimize: false)),
                 withExectime: 0)
 
-            #expect(result == false)
-            #expect(stats.compute().aspectIntersectionNilCount == 1)
+            #expect(result1 == false)
+            computed = stats.compute()
+            #expect(computed.maybeInterestingSamples == 1)
+            #expect(computed.aspectIntersectionNilCount == 1)
+            #expect(computed.aspectIntersectionNilRate == 1.0)
+
+            evaluator.shouldReturnNil = false
+            let result2 = fuzzer.processMaybeInteresting(
+                prog, havingAspects: initialAspects,
+                origin: .corpusImport(mode: .interestingOnly(shouldMinimize: false)),
+                withExectime: 0)
+
+            #expect(result2 == true)
+            computed = stats.compute()
+            #expect(computed.maybeInterestingSamples == 2)
+            #expect(computed.aspectIntersectionNilCount == 1)
+            #expect(computed.aspectIntersectionNilRate == 0.5)
+
+            // Verify multi-node aggregation across worker nodes.
+            let childUUID = UUID()
+            fuzzer.dispatchEvent(fuzzer.events.ChildNodeConnected, data: childUUID)
+            let childStats = Fuzzilli_Protobuf_Statistics.with {
+                $0.maybeInterestingSamples = 8
+                $0.aspectIntersectionNilCount = 2
+                $0.aspectIntersectionNilRate = 0.25
+            }
+            stats.importData(childStats, from: childUUID)
+
+            computed = stats.compute()
+            #expect(computed.maybeInterestingSamples == 10)
+            #expect(computed.aspectIntersectionNilCount == 3)
+            #expect(abs(computed.aspectIntersectionNilRate - 0.3) < 1e-9)
         }
     }
 
@@ -329,6 +430,197 @@ class TestAspects: ProgramAspects {
             fuzzer.importProgram(prog, origin: .child(id: child1UUID))
             let postImportRate = stats.compute().parentInstanceImportRate
             #expect(postImportRate == 7.0 / 8.0 || postImportRate == 6.0 / 8.0)
+        }
+    }
+
+    @Test func testMachineReadableFuzzerAndMutatorStats() throws {
+        let config = Configuration(
+            logLevel: .info,
+            tag: "v8:deadbeef commit-position:12345",
+            machineReadableStats: true
+        )
+        let fuzzer = makeMockFuzzer(config: config)
+
+        try fuzzer.sync {
+            let stats = Statistics()
+            stats.initialize(with: fuzzer)
+
+            let mutator = Array(fuzzer.mutators).first!
+            mutator.invoked()
+            mutator.addedInstructions(8)
+            mutator.generatedValidSample()
+            mutator.generatedInterestingSample()
+            mutator.failedToGenerate()
+
+            var data = stats.compute()
+            data.totalSamples = 100
+            data.validSamples = 60
+            data.interestingSamples = 15
+            data.lastInterestingSample = 4.5
+            data.corpusSize = 42
+            data.avgCorpusSize = 42.0
+            data.timedOutSamples = 2
+            data.crashingSamples = 1
+            data.maybeInterestingSamples = 20
+            data.aspectIntersectionNilCount = 5
+            data.aspectIntersectionNilRate = 0.25
+            data.totalExecs = 500
+            data.coverage = 0.125
+            data.fuzzerOverhead = .nan  // Non-finite values must not fail JSON encoding
+
+            let standaloneJSON = try #require(
+                Statistics.machineReadableFuzzerStats(
+                    data,
+                    of: fuzzer,
+                    state: "Fuzzing (with MutationEngine)"
+                )
+            )
+            #expect(!standaloneJSON.contains("\n"))
+            #expect(standaloneJSON.utf8.count < 10_000)
+
+            let parsedStandalone = try #require(
+                JSONSerialization.jsonObject(with: Data(standaloneJSON.utf8)) as? [String: Any]
+            )
+            #expect(parsedStandalone["fuzzilliStats"] as? String == "fuzzer")
+            #expect(parsedStandalone["tag"] as? String == "v8:deadbeef commit-position:12345")
+            #expect(parsedStandalone["state"] as? String == "Fuzzing (with MutationEngine)")
+            #expect(parsedStandalone["uptime"] as? Double != nil)
+
+            let metrics = try #require(parsedStandalone["stats"] as? [String: Any])
+            #expect(metrics["totalSamples"] as? Int == 100)
+            #expect(metrics["validSamples"] as? Int == 60)
+            #expect(metrics["interestingSamples"] as? Int == 15)
+            #expect(metrics["lastInterestingSample"] as? Double == 4.5)
+            #expect(metrics["corpusSize"] as? Int == 42)
+            #expect(metrics["avgCorpusSize"] as? Double == 42.0)
+            #expect(metrics["coverage"] as? Double == 0.125)
+            #expect(metrics["maybeInterestingSamples"] as? Int == 20)
+            #expect(metrics["aspectIntersectionNilCount"] as? Int == 5)
+            #expect(metrics["aspectIntersectionNilRate"] as? Double == 0.25)
+            #expect(metrics["fuzzerOverhead"] as? String == "NaN")
+            #expect(metrics["totalExecs"] as? Int == 500)
+            #expect(metrics["differentialSamples"] == nil)
+
+            // Verify per-mutator JSON lines (one independent line per mutator).
+            let mutatorLines = Statistics.machineReadableMutatorStats(data, of: fuzzer)
+            #expect(mutatorLines.count == fuzzer.mutators.count)
+
+            var parsedByMutator = [String: [String: Any]]()
+            for line in mutatorLines {
+                #expect(!line.contains("\n"))
+                #expect(line.utf8.count < maxMachineReadableStatsLineLength)
+                let parsed = try #require(
+                    JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                )
+                #expect(parsed["fuzzilliStats"] as? String == "mutator")
+                #expect(parsed["tag"] as? String == "v8:deadbeef commit-position:12345")
+                #expect(parsed["uptime"] as? Double != nil)
+                let name = try #require(parsed["mutator"] as? String)
+                let entryStats = try #require(parsed["stats"] as? [String: Any])
+                parsedByMutator[name] = entryStats
+            }
+
+            let firstMutator = try #require(parsedByMutator[mutator.name])
+            #expect(firstMutator["invocationCount"] as? Int == 1)
+            #expect(firstMutator["successfulGenerationCount"] as? Int == 1)
+            #expect(firstMutator["totalSamples"] as? Int == 2)
+            #expect(firstMutator["correctSamples"] as? Int == 2)
+            #expect(firstMutator["interestingSamples"] as? Int == 1)
+            #expect(firstMutator["failures"] as? Int == 1)
+            #expect(firstMutator["totalInstructionsProduced"] as? Int == 8)
+
+            // Unused mutators have empty proto3 default-omitted stats dictionaries.
+            if let unusedMutator = fuzzer.mutators.first(where: { $0.name != mutator.name }) {
+                let unusedEntry = try #require(parsedByMutator[unusedMutator.name])
+                #expect(unusedEntry.isEmpty)
+            }
+        }
+    }
+
+    @Test func testMachineReadableStatsAllMutatorsAndLineLengthHardLimit() throws {
+        let longTag =
+            "chromium:0123456789abcdef0123456789abcdef01234567 commit-position:1500000 "
+            + "instance:autozilli-chromium-mojo-experimental-99 corpus:rarity started:2026-10-28"
+        let config = Configuration(
+            logLevel: .info,
+            tag: longTag,
+            machineReadableStats: true
+        )
+        let allMutators = WeightedList<Mutator>([
+            (ExplorationMutator(), 3),
+            (CodeGenMutator(), 2),
+            (SpliceMutator(), 2),
+            (ProbingMutator(), 2),
+            (InputMutator(typeAwareness: .loose), 2),
+            (InputMutator(typeAwareness: .aware), 1),
+            (ConcatMutator(), 1),
+            (OperationMutator(), 1),
+            (PropertyAccessorMutator(), 1),
+            (CombineMutator(), 1),
+            (FixupMutator(), 1),
+            (BinaryenWasmMutator(), 1),
+        ])
+        let env = JavaScriptEnvironment()
+        let fuzzer = Fuzzer(
+            configuration: config,
+            scriptRunner: MockScriptRunner(),
+            referenceScriptRunner: nil,
+            engine: MutationEngine(numConsecutiveMutations: 5),
+            mutators: allMutators,
+            codeGenerators: WeightedList<CodeGenerator>([(CodeGenerators[0], 1)]),
+            programTemplates: WeightedList<ProgramTemplate>([(ProgramTemplates[0], 1)]),
+            evaluator: MockEvaluator(),
+            environment: env,
+            lifter: JavaScriptLifter(
+                prefix: "", suffix: "", ecmaVersion: .es6, environment: env,
+                alwaysEmitVariables: false),
+            corpus: BasicCorpus(minSize: 1000, maxSize: 2000, minMutationsPerSample: 5),
+            minimizer: Minimizer()
+        )
+
+        fuzzer.sync {
+            fuzzer.initialize()
+            var data = Fuzzilli_Protobuf_Statistics()
+            for mutator in allMutators {
+                data.contributorStats.append(
+                    Fuzzilli_Protobuf_Statistics.ContributorStats.with {
+                        $0.name = mutator.name
+                        $0.invocationCount = 9_876_543_210
+                        $0.successfulGenerationCount = 9_123_456_789
+                        $0.totalSamples = 9_000_000_003
+                        $0.correctSamples = 6_000_000_001
+                        $0.interestingSamples = 123_456_789
+                        $0.invalidSamples = 3_000_000_002
+                        $0.timedOutSamples = 45_678_901
+                        $0.crashingSamples = 42
+                        $0.differentialSamples = 7
+                        $0.failures = 876_543_207
+                        $0.totalInstructionsProduced = 98_765_432_101
+                    }
+                )
+            }
+
+            let lines = Statistics.machineReadableMutatorStats(data, of: fuzzer)
+            #expect(lines.count == 12)
+            for line in lines {
+                // TerminalUI adds 26 bytes ("\u{001B}[0;37m[Statistics] ...\u{001B}[0;0m").
+                #expect(line.utf8.count + 26 < maxMachineReadableStatsLineLength)
+                #expect(line.utf8.count < 1_500)
+            }
+
+            // Exceeding the 10,000-byte line limit triggers the overflow hard-error handler.
+            struct OversizedPayload: Encodable {
+                let fuzzilliStats = "fuzzer"
+                let padding: String
+            }
+            var capturedOverflow: String?
+            let result = encodeMachineReadableStatsJSON(
+                OversizedPayload(padding: String(repeating: "x", count: 10_001)),
+                loggerLabel: "Statistics",
+                onOverflow: { capturedOverflow = $0 }
+            )
+            #expect(result == nil)
+            #expect(capturedOverflow?.contains("exceeds limit of 10000 bytes") == true)
         }
     }
 }

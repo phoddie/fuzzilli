@@ -22,7 +22,7 @@ private let HoleLeakGenerator = CodeGenerator(
 }
 
 let v8HoleFuzzingProfile = Profile(
-    processArgs: { randomize in
+    processArgs: { _ in
         var args = [
             "--expose-gc",
             "--expose-externalize-string",
@@ -72,17 +72,29 @@ let v8HoleFuzzingProfile = Profile(
 
     additionalCodeGenerators: [
         (ForceJITCompilationThroughLoopGenerator, 5),
-        (ForceTurboFanCompilationGenerator, 5),
-        (ForceMaglevCompilationGenerator, 5),
-        (ForceOsrGenerator, 5),
+        (ForceTurboFanCompilationGenerator, 15),
+        (ForceMaglevCompilationGenerator, 15),
+        (ForceWasmTurboFanCompilationGenerator, 5),
+        (CompileBaselineGenerator, 10),
+        (ForceOsrGenerator, 10),
         (NeverOptimizeFunctionGenerator, 5),
+        (DisableEagerInliningGenerator, 5),
+        (DeoptimizeFunctionGenerator, 5),
+        (DeoptimizeNowGenerator, 5),
+        (SetForceSlowPathGenerator, 5),
         (V8GcGenerator, 10),
         (V8DispatchTableGCIntervalGenerator, 5),
         (V8SimulateNewspaceFullGenerator, 5),
         (HoleLeakGenerator, 25),
+        (ArrayBufferDetachGenerator, 5),
+        (UndetectableGenerator, 1),
         (V8InterceptorObjectGenerator, 5),
         (V8AccessCheckedObjectGenerator, 5),
         (V8SetAccessPolicyGenerator, 5),
+        (RealmEvalGenerator, 5),
+        (RealmGlobalGenerator, 5),
+        (RealmGenerator, 1),
+        (RealmCodeStringGenerator, 1),
     ],
 
     additionalProgramTemplates: WeightedList<ProgramTemplate>([]),
@@ -100,12 +112,15 @@ let v8HoleFuzzingProfile = Profile(
         "isOneByteString": .function([.plain(.jsString)] => .boolean),
         "createExternalizableString": .function([.plain(.jsString)] => .jsString),
         "createExternalizableTwoByteString": .function([.plain(.jsString)] => .jsString),
+        "Realm": .jsD8Realm,
     ],
 
     additionalObjectGroups: [
         jsD8, jsD8Test, jsD8FastCAPI, gcOptions,
-        jsD8AccessCheckedObject, .jsWorkers, .jsWorkerPrototype,
+        jsD8AccessCheckedObject, jsD8Realm,
+        .jsWorkers, .jsWorkerPrototype,
         .jsWorkerConstructors,
+        jsRealmObject,
     ],
 
     additionalEnumerations: [.gcTypeEnum, .gcExecutionEnum, .jsD8AccessPolicyEnum],

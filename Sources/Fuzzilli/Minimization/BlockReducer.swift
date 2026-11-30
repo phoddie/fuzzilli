@@ -15,6 +15,8 @@
 /// Reducer to remove unecessary block groups.
 struct BlockReducer: Reducer {
     func reduce(with helper: MinimizationHelper) {
+        reduceBlockGroupsBatch(with: helper)
+
         /// Here we iterate over the blocks in the code while also changing the code (by removing blocks). This works
         /// since we are for the most part only nopping out block instructions, not moving them around. In the cases
         /// where code is moved, only code inside the processed block is moved, and the iteration order visits inner
@@ -84,14 +86,18 @@ struct BlockReducer: Reducer {
                 .beginConstructor:
                 reduceFunctionOrConstructor(group, with: helper)
 
-            case .beginCodeString:
+            case .beginCodeString,
+                .beginRealmCodeString:
                 reduceCodeString(group, with: helper)
 
-            case .beginBlockStatement,
-                .beginWasmFunction,
+            case .beginWasmFunction,
                 .beginWasmModule,
-                .wasmBeginTryDelegate,
-                .wasmBeginTryTable,
+                .wasmBeginTypeGroup:
+                // The instructions in the body of a Wasm function, module, or type group aren't
+                // valid in the surrounding context, so either remove the entire group or nothing.
+                helper.tryNopping(group.instructionIndices)
+
+            case .beginBlockStatement,
                 .beginBundleScript,
                 .beginBundleModule,
                 .beginPendingBundleModule,
@@ -99,16 +105,14 @@ struct BlockReducer: Reducer {
                 reduceGenericBlockGroup(group, with: helper)
 
             case .wasmBeginBlock,
-                .wasmBeginLoop:
+                .wasmBeginLoop,
+                .wasmBeginTryTable,
+                .wasmBeginTryDelegate:
                 let rewroteProgram = reduceGenericWasmBlockGroup(group, with: helper)
                 if rewroteProgram {
                     return
                 }
 
-            case .wasmBeginCatchAll,
-                .wasmBeginCatch:
-                // These instructions are handled in the reduceWasmTryCatch.
-                break
             case .wasmBeginTry:
                 reduceWasmTryCatch(group, with: helper)
 
@@ -118,14 +122,139 @@ struct BlockReducer: Reducer {
                     return
                 }
 
-            case .wasmBeginTypeGroup:
-                // Try to remove the full type group if it is unused.
-                reduceGenericBlockGroup(group, with: helper)
-
             default:
                 fatalError("Unknown block group: \(helper.code[group.head].op.name)")
             }
         }
+    }
+
+    /// Removes multiple unused block groups at once using delta debugging (`ddmin`), before the
+    /// per-block loop processes surviving blocks individually.
+    private func reduceBlockGroupsBatch(with helper: MinimizationHelper) {
+        // Index removable block groups by their closing instruction (`tail`) for the backward scan.
+        var groupByTail = [Int: BlockGroup]()
+        for group in helper.code.findAllBlockGroups() {
+            switch helper.code[group.head].op.opcode {
+            // Switch cases are handled by `reduceBeginSwitch`, and bundle scripts/modules are left
+            // to the per-block loop.
+            case .beginSwitchCase, .beginSwitchDefaultCase,
+                .beginBundleScript, .beginBundleModule,
+                .beginPendingBundleModule, .beginBundleModuleEntryPoint:
+                continue
+            default:
+                // Whole-group removal (`head...tail`) is valid for any standalone block group.
+                groupByTail[group.tail] = group
+            }
+        }
+        guard !groupByTail.isEmpty else { return }
+
+        var ddmin = DefUseClosedReducer(helper: helper)
+        let initialUseCount = ddmin.useCount
+
+        // Heuristic: GenericInstructionReducer runs right before BlockReducer, so any surviving
+        // simple instruction that already had no outputs (e.g. Return, SetProperty, LoopBreak) or
+        // 0 uses when BlockReducer started was likely kept because removing it broke the program.
+        // Skip batch-removing block groups containing such instructions (if removing the whole
+        // group is still valid, e.g. a loop with a LoopBreak, the per-block loop below catches it).
+        func isKeptZeroUseSimple(_ i: Int) -> Bool {
+            let instr = helper.code[i]
+            return !instr.isNop && instr.isSimple
+                && instr.allOutputs.allSatisfy { initialUseCount[$0.number] == 0 }
+        }
+
+        func hasInnerBlockGroups(_ group: BlockGroup) -> Bool {
+            ((group.head + 1)..<group.tail).contains {
+                !helper.code[$0].isNop && groupByTail[$0] != nil
+            }
+        }
+
+        // Returns the instruction range for `group`, extended backwards to include any
+        // immediately preceding ad-hoc Wasm signature definitions used only by `group`'s block
+        // instructions so that removing a Wasm block or function also removes its signatures.
+        func candidateRange(for group: BlockGroup, minIdx: Int, useCount: [Int]) -> ClosedRange<Int>
+        {
+            var lowerBound = group.head
+            var prev = group.head - 1
+            while prev >= minIdx {
+                if helper.code[prev].isNop {
+                    prev -= 1
+                    continue
+                }
+                guard
+                    helper.code[prev].op is WasmDefineAdHocSignatureType
+                        || helper.code[prev].op is WasmDefineAdHocModuleSignatureType
+                else { break }
+                let sig = helper.code[prev].output
+                let usesInGroup = group.blockInstructionIndices.reduce(0) { count, blockIdx in
+                    count + helper.code[blockIdx].inputs.count(where: { $0 == sig })
+                }
+                guard usesInGroup > 0 && useCount[sig.number] == usesInGroup else { break }
+                lowerBound = prev
+                prev -= 1
+            }
+            return lowerBound...group.tail
+        }
+
+        // Scans backwards from `startIdx` down to `minIdx`, grouping unused block groups into
+        // batches of up to `currentChunkSize` groups and removing them with `ddmin`. If an outer
+        // block group cannot be removed as a whole, `reduceRange` recurses into its body
+        // (`group.head + 1 ... group.tail - 1`).
+        func reduceRange(
+            from startIdx: Int, downTo minIdx: Int, ddmin: inout DefUseClosedReducer
+        ) {
+            var currentChunkSize = 4
+            var cursor = startIdx
+            while cursor >= minIdx {
+                var candidates = [(group: BlockGroup, range: ClosedRange<Int>)]()
+                var idx = cursor
+                while idx >= minIdx && candidates.count < currentChunkSize {
+                    if !helper.code[idx].isNop, let group = groupByTail[idx] {
+                        assert(group.head >= minIdx)
+                        let range = candidateRange(
+                            for: group, minIdx: minIdx, useCount: ddmin.useCount)
+                        if !range.contains(where: { isKeptZeroUseSimple($0) }),
+                            ddmin.trySelectCandidate(range)
+                        {
+                            candidates.append((group, range))
+                            idx = range.lowerBound - 1
+                            continue
+                        }
+                    }
+                    idx -= 1
+                }
+                guard let lastCandidate = candidates.last else { break }
+
+                ddmin.reduceBatch(
+                    candidates,
+                    rangeOf: \.range,
+                    onBatchSuccess: { nopped in
+                        currentChunkSize = min(DefUseClosedReducer.maxChunkSize, nopped.count * 2)
+                    },
+                    onSingleFailure: { ddmin, candidate in
+                        currentChunkSize = 1
+                        // If removing an outer block group failed, recursively batch-reduce
+                        // any inner block groups inside it.
+                        if hasInnerBlockGroups(candidate.group) {
+                            reduceRange(
+                                from: candidate.group.tail - 1,
+                                downTo: candidate.group.head + 1,
+                                ddmin: &ddmin)
+                        }
+                        helper.markNopFailed(Array(candidate.range))
+                    },
+                    onCandidateDropped: { ddmin, candidate in
+                        if hasInnerBlockGroups(candidate.group) {
+                            reduceRange(
+                                from: candidate.group.tail - 1,
+                                downTo: candidate.group.head + 1,
+                                ddmin: &ddmin)
+                        }
+                    })
+                cursor = lastCandidate.range.lowerBound - 1
+            }
+        }
+
+        reduceRange(from: helper.code.count - 1, downTo: 0, ddmin: &ddmin)
     }
 
     private func reduceObjectLiteral(_ literal: Block, with helper: MinimizationHelper) {
@@ -196,7 +325,7 @@ struct BlockReducer: Reducer {
             }
         }
         fieldDefinitionInstructions.append(helper.code[definition.tail])
-        if bodyInstruction.isEmpty {
+        if !bodyInstruction.contains(where: { !$0.isNop }) {
             // No need to attempt any reordering. This early bail-out is required to ensure minimization terminates.
             // Otherwise, this reordering would be retried every time, and count as a successful modification of the code.
             return
@@ -211,7 +340,11 @@ struct BlockReducer: Reducer {
 
         // Code reordering can change the numbering of variables, so they need to be renumbered.
         // The resulting code may also not be valid since we're moving code out of a method definition.
-        helper.tryReplacements(replacements, renumberVariables: true, expectCodeToBeValid: false)
+        if helper.tryReplacements(replacements, renumberVariables: true, expectCodeToBeValid: false)
+        {
+            helper.tryNopping(
+                Array(definition.head..<(definition.head + fieldDefinitionInstructions.count)))
+        }
     }
 
     private func reduceFunctionInClassDefinition(_ function: Block, with helper: MinimizationHelper)
@@ -345,12 +478,15 @@ struct BlockReducer: Reducer {
         let endInstr = helper.code[group.tail]
         // Drop the signature from the inputs before remapping.
         let blockInputs = beginInstr.inputs.dropFirst()
-        let endInstrInputs = endInstr.inputs.dropFirst()
+        let endInstrInputs = endInstr.inputs.suffix(endInstr.numOutputs)
         var varReplacements = Dictionary(
             uniqueKeysWithValues: zip(beginInstr.innerOutputs.dropFirst(), blockInputs))
         varReplacements.merge(
             zip(endInstr.outputs, endInstrInputs.map { varReplacements[$0] ?? $0 }),
             uniquingKeysWith: { _, _ in fatalError("duplicate variables") })
+        // Without parameters and results there is nothing to shortcut, and
+        // `tryNopping(group.blockInstructionIndices)` above already tested removing the delimiters.
+        guard !varReplacements.isEmpty else { return false }
         var newCode = Code(isBundle: helper.code.isBundle)
         for (i, instr) in helper.code.enumerated() {
             if i == group.head || i == group.tail {
@@ -420,49 +556,23 @@ struct BlockReducer: Reducer {
     private func reduceWasmTryCatch(_ group: BlockGroup, with helper: MinimizationHelper) {
         assert(helper.code[group.head].op is WasmBeginTry)
 
-        var candidates = group.instructionIndices
-
-        if helper.tryNopping(candidates) {
+        if helper.tryNopping(group.instructionIndices) {
             // (1)
             // We successfully removed the whole try-catch statement.
             return
         }
 
-        // Add the head and tail of the block. These are the
-        // WasmBeginTry/WasmEndTry instructions.
-        candidates = [group.head, group.tail]
-
-        var blocks: [Block] = []
-
-        // Start iterating over the try catch statements.
-        var instructionIdx = group.head + 1
-        while instructionIdx < group.tail {
-            if helper.code[instructionIdx].op is WasmBeginCatch
-                || helper.code[instructionIdx].op is WasmBeginCatchAll
-            {
-                let block = helper.code.block(startingAt: instructionIdx)
-                blocks.append(block)
-                candidates.append(block.head)
-                candidates.append(block.tail)
-                instructionIdx = block.tail
-            } else {
-                instructionIdx += 1
-            }
-        }
-
-        if helper.tryNopping(candidates) {
+        if helper.tryNopping(group.blockInstructionIndices) {
             // (2)
             // We successfully removed the try catch while keeping the
             // content inside.
             return
         }
 
-        for block in blocks {
+        for block in group.blocks.dropFirst() {
             // (3) Try to remove the catches here.
-            // Skip the last instruction as it is both the .endBlock as well as the .startBlock for
-            // the next catch (or the overall end of the try).
-            let allInstructions = block.allInstructions
-            helper.tryNopping(Array(allInstructions[0..<allInstructions.endIndex - 1]))
+            // Exclude block.tail, which is also the head of the next catch (or WasmEndTry).
+            helper.tryNopping(Array(block.head..<block.tail))
         }
     }
 
@@ -619,8 +729,12 @@ struct BlockReducer: Reducer {
     }
 
     private func reduceCodeString(_ codestring: BlockGroup, with helper: MinimizationHelper) {
-        assert(helper.code[codestring.head].op is BeginCodeString)
-        assert(helper.code[codestring.tail].op is EndCodeString)
+        assert(
+            helper.code[codestring.head].op is BeginCodeString
+                || helper.code[codestring.head].op is BeginRealmCodeString)
+        assert(
+            helper.code[codestring.tail].op is EndCodeString
+                || helper.code[codestring.tail].op is EndRealmCodeString)
 
         // To remove CodeStrings, we replace the BeginCodeString with a LoadString operation and the EndCodeString with a Nop.
         // This way, the code inside the CodeString will execute directly and any following `eval()` call on that CodeString

@@ -81,6 +81,11 @@ public class ProgramBuilder {
     /// Context analyzer to keep track of the currently active IL context.
     private var contextAnalyzer: ContextAnalyzer
 
+    /// Whether we're inside a context which doesn't "see" variables outside of the context.
+    public var isInsideSeparateGlobalScope: Bool {
+        return contextAnalyzer.isInsideSeparateGlobalScope
+    }
+
     /// Visible variables management.
     /// The `scopes` stack contains one entry per currently open scope containing all variables created in that scope.
     private(set) var scopes = Stack<[Variable]>([[]])
@@ -600,11 +605,17 @@ public class ProgramBuilder {
     }
 
     // Generate a string not already contained in `notIn` using the provided `generator`. If it fails
-    // repeatedly, return a random string instead.
+    // repeatedly, return a random identifier string instead.
     public func generateString(_ generator: () -> String, notIn: any Collection<String>) -> String {
         Self.generateConstrained(
             generator, notIn: notIn,
-            fallback: { String.random(ofLength: Int.random(in: 1...5)) })
+            fallback: {
+                var result: String
+                repeat {
+                    result = "p" + String.random(ofLength: Int.random(in: 1...4))
+                } while notIn.contains(result)
+                return result
+            })
     }
 
     // Find a random variable to use as a string that isn't contained in `notIn`. If it fails
@@ -1206,8 +1217,11 @@ public class ProgramBuilder {
 
     /// Returns a random variable satisfying the given constraints or nil if none is found.
     public func findVariable(satisfying filter: ((Variable) -> Bool) = { _ in true }) -> Variable? {
-        if isBundle && !hasVisibleVariables {
+        if (isBundle || context.contains(.wasmTypeGroup) || context.inWasm) && !hasVisibleVariables
+        {
             // Bundles don't have visible variables before we've started generating the bundle items.
+            // Generators in .wasmTypeGroup and Wasm contexts query `findVariable` for optional existing
+            // Wasm definitions (e.g. supertypes, signatures, or functions), which may happen before any variables exist.
             return nil
         }
         assert(hasVisibleVariables)
@@ -1693,7 +1707,37 @@ public class ProgramBuilder {
 
     /// Adopts an instruction from the program that is currently configured for adoption into the program being constructed.
     public func adopt(_ instr: Instruction) {
-        internalAppend(Instruction(instr.op, inouts: adopt(instr.inouts)))
+        var op = instr.op
+        if hasVisibleClassDefinition {
+            op = handleClassInstructionAdoption(op)
+        }
+        internalAppend(Instruction(op, inouts: adopt(instr.inouts)))
+    }
+
+    // Flushes pending private members on EndClassDefinition and renames colliding private member
+    // declarations to prevent duplicate definitions, which cause early SyntaxErrors in JavaScript.
+    private func handleClassInstructionAdoption(_ op: Operation) -> Operation {
+        switch op.opcode {
+        case .classAddPrivateProperty(let propOp)
+        where currentClassDefinition.privateFields.contains(propOp.propertyName):
+            let newName = generateString(
+                randomCustomIdentifierName, notIn: currentClassDefinition.allPrivateFields)
+            return ClassAddPrivateProperty(
+                propertyName: newName, hasValue: propOp.hasValue, isStatic: propOp.isStatic)
+        case .beginClassPrivateMethod(let methodOp)
+        where currentClassDefinition.privateFields.contains(methodOp.methodName):
+            let newName = generateString(
+                randomCustomPrivateMethodName, notIn: currentClassDefinition.allPrivateFields)
+            return BeginClassPrivateMethod(
+                methodName: newName, parameters: methodOp.parameters,
+                isStatic: methodOp.isStatic, isGenerator: methodOp.isGenerator,
+                isAsync: methodOp.isAsync)
+        case .endClassDefinition:
+            currentClassDefinition.emitPendingPrivateMembers()
+            return op
+        default:
+            return op
+        }
     }
 
     /// Append an instruction at the current position.
@@ -2038,11 +2082,15 @@ public class ProgramBuilder {
         //
         var variableMap = remappedVariables
         for instr in program.code where slice.contains(instr.index) {
+            var op = instr.op
+            if hasVisibleClassDefinition {
+                op = handleClassInstructionAdoption(op)
+            }
             for output in instr.allOutputs {
                 variableMap[output] = nextVariable()
             }
             let inouts = instr.inouts.map({ variableMap[$0]! })
-            append(Instruction(instr.op, inouts: inouts))
+            append(Instruction(op, inouts: inouts))
         }
 
         trace("Splicing done")
@@ -2239,7 +2287,8 @@ public class ProgramBuilder {
                 // visible Variables. Therefore we should always have some Variables visible if we want to use them.
 
                 assert(
-                    isBundle || hasVisibleJsVariables,
+                    isBundle || hasVisibleJsVariables || context.contains(.wasmTypeGroup)
+                        || context.inWasm,
                     "CodeGenerators assume that there are visible variables to use. Use buildPrefix() to generate some initial variables in a new program"
                 )
 
@@ -2347,6 +2396,7 @@ public class ProgramBuilder {
 
         assert(!valueGenerators.isEmpty)
         let previousNumberOfVisibleVariables = numberOfVisibleVariables
+        let previousNumberOfVisibleJsVariables = numberOfVisibleJsVariables
         var totalNumberOfGeneratedInstructions = 0
 
         // ValueGenerators can be recursive.
@@ -2357,7 +2407,12 @@ public class ProgramBuilder {
 
         let currentBudget = 2 * n
 
-        while numberOfVisibleVariables - previousNumberOfVisibleVariables < n {
+        // ValueGenerators in .javascript include WasmTypeGroupWithAllTypesGenerator, which only
+        // produces .wasmTypeDef() variables. Keep generating until at least n JS variables exist.
+        while numberOfVisibleVariables - previousNumberOfVisibleVariables < n
+            || (context.contains(.javascript)
+                && numberOfVisibleJsVariables - previousNumberOfVisibleJsVariables < n)
+        {
 
             let generator = valueGenerators.randomElement()!
 
@@ -2398,7 +2453,7 @@ public class ProgramBuilder {
 
         trace("Start of prefix code")
         buildValues(numValuesToBuild)
-        assert(numberOfVisibleVariables >= numValuesToBuild)
+        assert(numberOfVisibleJsVariables >= numValuesToBuild)
         trace("End of prefix code. \(numberOfVisibleVariables) variables are now visible")
     }
 
@@ -2408,6 +2463,17 @@ public class ProgramBuilder {
     public func buildIntoTypeGroup(endTypeGroupInstr instr: Instruction, by mode: BuildingMode) {
         assert(instr.op is WasmEndTypeGroup)
         assert(context.contains(.wasmTypeGroup))
+
+        // Don't expand singleton rec-groups defining canonical mutable array types required by
+        // compile-time builtins, as adding another type breaks their canonical identity.
+        if instr.inputs.count == 1,
+            let desc = type(of: adopt(instr.input(0))).wasmTypeDefinition?.description
+                as? WasmArrayTypeDescription,
+            desc.isCanonicalBuiltinArrayCandidate
+        {
+            adopt(instr)
+            return
+        }
 
         // We need to update the inputs later, so take note of the visible variables here.
         let oldVisibleVariables = visibleVariables
@@ -2446,7 +2512,11 @@ public class ProgramBuilder {
         let depth = scheduled.count
 
         // Split budget evenly at yield points.
-        let budgetPerYieldPoint = budget / generator.parts.count
+        let budgetPerYieldPoint = budget / max(1, generator.parts.count - 1)
+        let enteredNewWasmFunction =
+            !context.contains(.wasmFunction) && generator.providedContexts.contains(.wasmFunction)
+        let wasmFunctionYieldPoints =
+            generator.tail.filter { $0.requiredContext.contains(.wasmFunction) }.count
 
         var numberOfGeneratedInstructions = 0
 
@@ -2544,8 +2614,16 @@ public class ProgramBuilder {
             let codeSizePre = code.count
             // Check if we need to or can create types here.
             createRequiredInputVariables(for: inputRequirements)
-            // Build into the block.
-            buildRecursive(n: budgetPerYieldPoint)
+            // Build into the block. When entering a new Wasm function, ensure the function body
+            // receives at least defaultWasmFunctionCodeGenerationAmount instructions across its
+            // yield points while keeping module-level .wasm budgets small.
+            let yieldBudget =
+                (enteredNewWasmFunction && context.contains(.wasmFunction))
+                ? max(
+                    budgetPerYieldPoint,
+                    defaultWasmFunctionCodeGenerationAmount / max(1, wasmFunctionYieldPoints))
+                : budgetPerYieldPoint
+            buildRecursive(n: yieldBudget)
             // Call the next scheduled stub.
             let _ = callNext()
             numberOfGeneratedInstructions += code.count - codeSizePre
@@ -3201,7 +3279,7 @@ public class ProgramBuilder {
                 receiver = obj
             }
             let propertyName: String
-            if let prop = privateProperties.randomElement() {
+            if let prop = (privateProperties + pendingPrivateProperties).randomElement() {
                 propertyName = prop
             } else {
                 propertyName = b.generateString(
@@ -3222,7 +3300,7 @@ public class ProgramBuilder {
                 receiver = obj
             }
             let methodName: String
-            if let method = privateMethods.randomElement() {
+            if let method = (privateMethods + pendingPrivateMethods).randomElement() {
                 methodName = method
             } else {
                 methodName = b.generateString(
@@ -3754,6 +3832,9 @@ public class ProgramBuilder {
     }
 
     public func explore(_ v: Variable, id: String, withArgs arguments: [Variable]) {
+        if isInsideSeparateGlobalScope {
+            fatalError("explore not supported inside a separate global scope")
+        }
         let rngSeed = UInt32(truncatingIfNeeded: randomInt())
         emit(
             Explore(id: id, numArguments: arguments.count, rngSeed: rngSeed),
@@ -3761,6 +3842,9 @@ public class ProgramBuilder {
     }
 
     public func probe(_ v: Variable, id: String) {
+        if isInsideSeparateGlobalScope {
+            fatalError("probe not supported inside a separate global scope")
+        }
         emit(Probe(id: id), withInputs: [v])
     }
 
@@ -3769,6 +3853,9 @@ public class ProgramBuilder {
         id: String, action: String, originalOperation: String, arguments: [Variable],
         hasOutput: Bool
     ) -> Variable? {
+        if isInsideSeparateGlobalScope {
+            fatalError("fixup not supported inside a separate global scope")
+        }
         let instr = emit(
             Fixup(
                 id: id, action: action, originalOperation: originalOperation,
@@ -3888,15 +3975,15 @@ public class ProgramBuilder {
     @discardableResult
     public func buildWorkerFunction(
         with descriptor: SubroutineDescriptor, named functionName: String? = nil,
-        defaultValues: [Variable] = [],
         _ body: ([Variable]) -> Void
     ) -> Variable {
-        assert(descriptor.parameters.numDefaultParameters == defaultValues.count)
+        if descriptor.parameters.numDefaultParameters > 0 {
+            fatalError("Worker functions can't have default parameters")
+        }
         setParameterTypesForNextSubroutine(descriptor.parameterTypes)
         let instr = emit(
             BeginWorkerFunction(
-                parameters: descriptor.parameters, functionName: functionName),
-            withInputs: defaultValues)
+                parameters: descriptor.parameters, functionName: functionName))
         bodyWithRecursionGuard(instr.output) { body(Array(instr.innerOutputs)) }
         emit(EndWorkerFunction())
         return instr.output
@@ -4674,6 +4761,13 @@ public class ProgramBuilder {
         return instr.output
     }
 
+    public func buildRealmCodeString(_ body: () -> Void) -> Variable {
+        let instr = emit(BeginRealmCodeString())
+        body()
+        emit(EndRealmCodeString())
+        return instr.output
+    }
+
     public func buildBlockStatement(_ body: (Variable) -> Void) {
         let label = emit(BeginBlockStatement()).innerOutput
         body(label)
@@ -4817,6 +4911,15 @@ public class ProgramBuilder {
                 limits: Limits(min: minPages, max: maxPages), isShared: isShared,
                 isMemory64: isMemory64)
         ).output
+    }
+
+    @discardableResult
+    public func jsGrowWasmMemory(
+        _ memory: Variable, by pages: Int64 = Int64.random(in: 0...9), guard isGuarded: Bool = false
+    ) -> Variable {
+        let isMemory64 = type(of: memory).wasmMemoryType?.isMemory64 ?? false
+        let numPages = isMemory64 ? loadBigInt(pages) : loadInt(pages)
+        return callMethod("grow", on: memory, withArgs: [numPages], guard: isGuarded)
     }
 
     @discardableResult
@@ -5146,6 +5249,15 @@ public class ProgramBuilder {
             ).output
         }
 
+        public func wasmJSPrototypesConfigureAll(
+            prototypes: Variable, functions: Variable, data: Variable, constructors: Variable
+        ) {
+            b.emit(
+                WasmJSPrototypesConfigureAll(),
+                withInputs: [prototypes, functions, data, constructors],
+                types: [.wasmArrayRef(), .wasmArrayRef(), .wasmArrayRef(), .wasmExternRef()])
+        }
+
         @discardableResult
         public func truncatef32Toi32(_ input: Variable, isSigned: Bool) -> Variable {
             return b.emit(
@@ -5469,7 +5581,7 @@ public class ProgramBuilder {
         @discardableResult
         public func wasmMemoryLoad(
             memory: Variable, dynamicOffset: Variable, loadType: WasmMemoryLoadType,
-            staticOffset: Int64
+            staticOffset: UInt64
         ) -> Variable {
             let addrType = b.type(of: memory).wasmMemoryType!.addrType
             return b.emit(
@@ -5481,7 +5593,7 @@ public class ProgramBuilder {
 
         public func wasmMemoryStore(
             memory: Variable, dynamicOffset: Variable, value: Variable,
-            storeType: WasmMemoryStoreType, staticOffset: Int64
+            storeType: WasmMemoryStoreType, staticOffset: UInt64
         ) {
             assert(b.type(of: value) == storeType.numberType())
             let addrType = b.type(of: memory).wasmMemoryType!.addrType
@@ -5495,7 +5607,7 @@ public class ProgramBuilder {
 
         @discardableResult
         func wasmAtomicLoad(
-            memory: Variable, address: Variable, loadType: WasmAtomicLoadType, offset: Int64,
+            memory: Variable, address: Variable, loadType: WasmAtomicLoadType, offset: UInt64,
             ordering: WasmMemoryOrdering = .sequentiallyConsistent
         ) -> Variable {
             let op = WasmAtomicLoad(loadType: loadType, offset: offset, ordering: ordering)
@@ -5504,7 +5616,7 @@ public class ProgramBuilder {
 
         func wasmAtomicStore(
             memory: Variable, address: Variable, value: Variable, storeType: WasmAtomicStoreType,
-            offset: Int64, ordering: WasmMemoryOrdering = .sequentiallyConsistent
+            offset: UInt64, ordering: WasmMemoryOrdering = .sequentiallyConsistent
         ) {
             let op = WasmAtomicStore(storeType: storeType, offset: offset, ordering: ordering)
             b.emit(op, withInputs: [memory, address, value])
@@ -5512,7 +5624,7 @@ public class ProgramBuilder {
 
         @discardableResult
         func wasmAtomicRMW(
-            memory: Variable, lhs: Variable, rhs: Variable, op: WasmAtomicRMWType, offset: Int64,
+            memory: Variable, lhs: Variable, rhs: Variable, op: WasmAtomicRMWType, offset: UInt64,
             ordering: WasmMemoryOrdering = .sequentiallyConsistent
         ) -> Variable {
             let op = WasmAtomicRMW(op: op, offset: offset, ordering: ordering)
@@ -5527,7 +5639,7 @@ public class ProgramBuilder {
         @discardableResult
         func wasmAtomicCmpxchg(
             memory: Variable, address: Variable, expected: Variable, replacement: Variable,
-            op: WasmAtomicCmpxchgType, offset: Int64,
+            op: WasmAtomicCmpxchgType, offset: UInt64,
             ordering: WasmMemoryOrdering = .sequentiallyConsistent
         ) -> Variable {
             let op = WasmAtomicCmpxchg(op: op, offset: offset, ordering: ordering)
@@ -6337,7 +6449,7 @@ public class ProgramBuilder {
             -> Variable
         {
             let type = b.type(of: trueValue) | b.type(of: falseValue)
-            assert(type.Is(.wasmAnything))
+            assert(ILType.wasmNonRefValueTypes.contains(type) || type.isWasmReferenceType)
             return b.emit(
                 WasmSelect(), withInputs: [trueValue, falseValue, condition],
                 types: [type, type, .wasmi32]
@@ -6451,6 +6563,15 @@ public class ProgramBuilder {
         }
 
         @discardableResult
+        public func wasmSimdShuffle(_ lhs: Variable, _ rhs: Variable, _ value: [UInt8]) -> Variable
+        {
+            return b.emit(
+                WasmSimdShuffle(value: value),
+                withInputs: [lhs, rhs], types: [.wasmSimd128, .wasmSimd128]
+            ).output
+        }
+
+        @discardableResult
         func wasmSimdSplat(kind: WasmSimdSplat.Kind, _ input: Variable) -> Variable {
             return b.emit(WasmSimdSplat(kind), withInputs: [input], types: [kind.laneType()]).output
         }
@@ -6477,7 +6598,7 @@ public class ProgramBuilder {
 
         func wasmSimdStoreLane(
             kind: WasmSimdStoreLane.Kind, memory: Variable, dynamicOffset: Variable,
-            staticOffset: Int64, from: Variable, lane: Int
+            staticOffset: UInt64, from: Variable, lane: Int
         ) {
             let isMemory64 = b.type(of: memory).wasmMemoryType!.isMemory64
             let dynamicOffsetType = isMemory64 ? ILType.wasmi64 : ILType.wasmi32
@@ -6490,7 +6611,7 @@ public class ProgramBuilder {
         @discardableResult
         func wasmSimdLoadLane(
             kind: WasmSimdLoadLane.Kind, memory: Variable, dynamicOffset: Variable,
-            staticOffset: Int64, into: Variable, lane: Int
+            staticOffset: UInt64, into: Variable, lane: Int
         ) -> Variable {
             let isMemory64 = b.type(of: memory).wasmMemoryType!.isMemory64
             let dynamicOffsetType = isMemory64 ? ILType.wasmi64 : ILType.wasmi32
@@ -6503,7 +6624,7 @@ public class ProgramBuilder {
 
         @discardableResult
         func wasmSimdLoad(
-            kind: WasmSimdLoad.Kind, memory: Variable, dynamicOffset: Variable, staticOffset: Int64
+            kind: WasmSimdLoad.Kind, memory: Variable, dynamicOffset: Variable, staticOffset: UInt64
         ) -> Variable {
             let isMemory64 = b.type(of: memory).wasmMemoryType!.isMemory64
             let dynamicOffsetType = isMemory64 ? ILType.wasmi64 : ILType.wasmi32
@@ -6511,6 +6632,17 @@ public class ProgramBuilder {
                 WasmSimdLoad(kind: kind, staticOffset: staticOffset),
                 withInputs: [memory, dynamicOffset],
                 types: [.object(ofGroup: "WasmMemory"), dynamicOffsetType]
+            ).output
+        }
+
+        @discardableResult
+        public func wasmArrayNew(arrayType: Variable, element: Variable, size: Variable) -> Variable
+        {
+            let arrayDesc = b.jsTyper.getTypeDescription(of: arrayType) as! WasmArrayTypeDescription
+            return b.emit(
+                WasmArrayNew(),
+                withInputs: [arrayType, element, size],
+                types: [.wasmTypeDef(), arrayDesc.elementType.unpacked(), .wasmi32]
             ).output
         }
 
@@ -6577,6 +6709,33 @@ public class ProgramBuilder {
             b.emit(
                 WasmArraySet(), withInputs: [array, index, element],
                 types: [.wasmGenericRef, .wasmi32, arrayDesc.elementType.unpacked()])
+        }
+
+        public func wasmArrayInitData(
+            array: Variable, arrayIndex: Variable, dataSegment: Variable, dataOffset: Variable,
+            size: Variable
+        ) {
+            let arrayDesc = b.jsTyper.getTypeDescription(of: array) as! WasmArrayTypeDescription
+            assert(arrayDesc.mutability)
+            assert(!arrayDesc.elementType.isWasmReferenceType)
+            b.emit(
+                WasmArrayInitData(),
+                withInputs: [array, arrayIndex, dataSegment, dataOffset, size],
+                types: [.wasmArrayRef(), .wasmi32, .wasmDataSegment(), .wasmi32, .wasmi32])
+        }
+
+        public func wasmArrayInitElem(
+            array: Variable, arrayIndex: Variable, elementSegment: Variable,
+            elementOffset: Variable, size: Variable
+        ) {
+            let arrayDesc = b.jsTyper.getTypeDescription(of: array) as! WasmArrayTypeDescription
+            assert(arrayDesc.mutability)
+            // TODO(bettscheider): Support more types than funcrefs.
+            assert(arrayDesc.elementType == .wasmFuncRef())
+            b.emit(
+                WasmArrayInitElem(),
+                withInputs: [array, arrayIndex, elementSegment, elementOffset, size],
+                types: [.wasmArrayRef(), .wasmi32, .wasmElementSegment(), .wasmi32, .wasmi32])
         }
 
         @discardableResult
@@ -6911,7 +7070,7 @@ public class ProgramBuilder {
     // 0 <= dynamicOffset + staticOffset <= memSize
     //
     // Note: In rare cases, the returned values may lead to an out-of-bounds memory access.
-    func generateMemoryIndexes(forMemory memory: Variable) -> (Variable, Int64) {
+    func generateMemoryIndexes(forMemory memory: Variable) -> (Variable, UInt64) {
         return generateAlignedMemoryIndexes(forMemory: memory, alignment: 1)
     }
 
@@ -6921,7 +7080,7 @@ public class ProgramBuilder {
     //
     // Note: In rare cases, the returned values may lead to an out-of-bounds memory access.
     func generateAlignedMemoryIndexes(forMemory memory: Variable, alignment: Int64) -> (
-        address: Variable, offset: Int64
+        address: Variable, offset: UInt64
     ) {
         assert(alignment > 0, "Alignment must be positive")
         let memoryTypeInfo = self.type(of: memory).wasmMemoryType!
@@ -6942,7 +7101,7 @@ public class ProgramBuilder {
         let currentAddress = dynamicOffsetValue + staticOffset
         // Calculate the minimal value needed to make the total address aligned.
         let adjustment = (alignment - (currentAddress % alignment)) % alignment
-        let alignedStaticOffset = staticOffset + adjustment
+        let alignedStaticOffset = UInt64(staticOffset + adjustment)
         return (dynamicOffset, alignedStaticOffset)
     }
 
@@ -6951,7 +7110,15 @@ public class ProgramBuilder {
     ) {
         var indexTypes: [Variable] = []
 
-        let fields = (0..<Int.random(in: 0...n)).map { _ in
+        assert(n >= 1)
+        // Only generate empty structs if a non-empty struct type is already visible in scope.
+        let hasNonEmptyStruct =
+            findVariable {
+                (self.type(of: $0).wasmTypeDefinition?.description as? WasmStructTypeDescription)?
+                    .fields.isEmpty == false
+            } != nil
+        let minFields = hasNonEmptyStruct ? 0 : 1
+        let fields = (0..<Int.random(in: minFields...n)).map { _ in
             var type: ILType
             // TODO(mliedtke): Allow non-nullable reference types. Right now we can't do this as
             // the WasmStructNewGenerator might then fail to generate a struct.
@@ -7038,7 +7205,7 @@ public class ProgramBuilder {
     /// signature of a new Wasm function. Differently to ad hoc signatures, these signature types
     /// can have super and sub types, so the function can be used as an instance of a super type at
     /// runtime (e.g., in casts or when called through the signature of a super type).
-    public func randomWasmFunctionSignatureTypeDef() -> Variable? {
+    public func randomWasmFunctionSignatureTypeDef(isJsCompatible: Bool = false) -> Variable? {
         let isUsable = { (v: Variable) -> Bool in
             guard
                 let desc = self.type(of: v).wasmTypeDefinition?.description
@@ -7046,11 +7213,19 @@ public class ProgramBuilder {
                 !desc.isAdHoc, !desc.hasUnresolvedSelfReferences()
             else { return false }
             let signature = desc.signature
-            // Functions with simd128 parameters or results can't be called from JS.
+            // Functions with simd128 or exnref parameters or results can't be called from JS.
             // TODO(mliedtke): They could be exported and then imported by another Wasm module once
             // we preserve the correct import type. Allow these signatures once we stop losing
             // the signature data when exporting the function to JS.
-            if (signature.parameterTypes + signature.outputTypes).contains(.wasmSimd128) {
+            if isJsCompatible
+                && !(signature.parameterTypes + signature.outputTypes).allSatisfy({ type in
+                    if type == .wasmSimd128 { return false }
+                    if case .Abstract(let heapTypeInfo) = type.wasmReferenceType?.kind {
+                        return heapTypeInfo.heapType.isUsableInJS()
+                    }
+                    return true
+                })
+            {
                 return false
             }
             // The function needs to be able to produce its results.
@@ -7126,7 +7301,9 @@ public class ProgramBuilder {
         return params => returnTypes
     }
 
-    public func randomWasmGcSignature(withResults: Bool = true, allowNonNullable: Bool = true)
+    public func randomWasmGcSignature(
+        withResults: Bool = true, allowNonNullable: Bool = true, isJsCompatible: Bool = false
+    )
         -> (signature: WasmSignature, indexTypes: [Variable])
     {
         let typeCount = Int.random(in: 0...10)
@@ -7145,13 +7322,21 @@ public class ProgramBuilder {
                 return ILType.wasmRef(.Index(isExact: isExact), nullability: nullability)
             } else {
                 let nullability = !allowNonNullable || probability(0.5)
-                let abstractRefTypes = WasmAbstractHeapType.allCases.map {
+                let heapTypes =
+                    isJsCompatible
+                    ? WasmAbstractHeapType.allCases.filter { $0.isUsableInJS() }
+                    : WasmAbstractHeapType.allCases
+                let abstractRefTypes = heapTypes.map {
                     ILType.wasmRef($0, nullability: nullability)
                 }
+                let valueTypes =
+                    isJsCompatible
+                    ? ILType.wasmNonRefValueTypes.filter { $0 != .wasmSimd128 }
+                    : ILType.wasmNonRefValueTypes
                 // Prefer value types.
                 return chooseUniform(
                     from: chooseBiased(
-                        from: [abstractRefTypes, ILType.wasmNonRefValueTypes], factor: 2))
+                        from: [abstractRefTypes, valueTypes], factor: 2))
             }
         }
         let signature =
@@ -7944,6 +8129,11 @@ public class ProgramBuilder {
                     })
             }
 
+            if instr.op.contextOpened.contains(.realmCode) {
+                // Hide all visible variables
+                newlyHiddenVariables.formUnion(visibleVariables)
+            }
+
             let newlyHiddenArray = Array(newlyHiddenVariables)
             if !newlyHiddenArray.isEmpty {
                 _ = newlyHiddenArray.map(hide)
@@ -8102,6 +8292,16 @@ public class ProgramBuilder {
             activeClassDefinitions.top.currentThisVariable = nil
         case .endClassDefinition:
             activeClassDefinitions.pop()
+        case .getPrivateProperty(let op):
+            recordPendingPrivatePropertyIfNeeded(op.propertyName)
+        case .setPrivateProperty(let op):
+            recordPendingPrivatePropertyIfNeeded(op.propertyName)
+        case .updatePrivateProperty(let op):
+            recordPendingPrivatePropertyIfNeeded(op.propertyName)
+        case .callPrivateMethod(let op):
+            recordPendingPrivateMethodIfNeeded(op.methodName)
+        case .callPrivateMethodWithSpread(let op):
+            recordPendingPrivateMethodIfNeeded(op.methodName)
 
         case .beginSwitch:
             activeSwitchBlocks.push(SwitchBlock(in: self))
@@ -8150,6 +8350,24 @@ public class ProgramBuilder {
             assert(!instr.op.requiredContext.contains(.switchBlock))
             assert(!instr.op.requiredContext.contains(.wasm))
             break
+        }
+    }
+
+    private func recordPendingPrivatePropertyIfNeeded(_ name: String) {
+        guard hasVisibleClassDefinition else { return }
+        if !activeClassDefinitions.elementsStartingAtTop().contains(where: {
+            $0.allPrivateFields.contains(name)
+        }) {
+            currentClassDefinition.recordPendingPrivateProperty(name)
+        }
+    }
+
+    private func recordPendingPrivateMethodIfNeeded(_ name: String) {
+        guard hasVisibleClassDefinition else { return }
+        if !activeClassDefinitions.elementsStartingAtTop().contains(where: {
+            $0.allPrivateFields.contains(name)
+        }) {
+            currentClassDefinition.recordPendingPrivateMethod(name)
         }
     }
 

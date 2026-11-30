@@ -379,6 +379,7 @@ public class JavaScriptEnvironment: ComponentBase {
         registerObjectGroup(.jsArrays)
         registerObjectGroup(.jsArguments)
         registerObjectGroup(.jsIterator)
+        registerObjectGroup(.jsIteratorResult)
         registerObjectGroup(.jsIteratorPrototype)
         registerObjectGroup(.jsIteratorConstructor)
         registerObjectGroup(.jsGenerators)
@@ -539,6 +540,7 @@ public class JavaScriptEnvironment: ComponentBase {
         registerObjectGroup(.jsIntlSegmenterConstructor)
         registerObjectGroup(.jsIntlSegmenterPrototype)
         registerObjectGroup(.jsIntlSegmenterSegments)
+        registerObjectGroup(.realmCodeString)
 
         for group in additionalObjectGroups {
             registerObjectGroup(group)
@@ -548,6 +550,7 @@ public class JavaScriptEnvironment: ComponentBase {
         registerEnumeration(ObjectGroup.jsTemporalDirectionParam)
         registerEnumeration(ObjectGroup.jsIntlRelativeTimeFormatUnitEnum)
         registerEnumeration(ObjectGroup.jsIntlSupportedValuesEnum)
+        registerEnumeration(ObjectGroup.jsIteratorWindowsUndersizedEnum)
         registerEnumeration(OptionsBag.jsTemporalUnitEnum)
         registerEnumeration(OptionsBag.jsTemporalRoundingModeEnum)
         registerEnumeration(OptionsBag.jsTemporalShowCalendarEnum)
@@ -790,6 +793,7 @@ public class JavaScriptEnvironment: ComponentBase {
         assert(builtinMethods.contains("toString"))
 
         checkConstructorAvailability()
+        removeProducersThatCannotBeProduced()
 
         // Log detailed information about the environment here so users are aware of it and can modify things if they like.
         logger.info("Initialized static JS environment model")
@@ -807,6 +811,73 @@ public class JavaScriptEnvironment: ComponentBase {
         logger.info(
             "Have \(customIdentifiers.count) custom identifier names: \(customIdentifiers.sorted())"
         )
+    }
+
+    /// Removes the producing methods and properties of object groups whose
+    /// instances cannot be produced. Types are removed if:
+    ///     1. They themselves cannot be produced
+    ///     2. Their producing type(s) cannot be produced
+    ///
+    /// This eliminates cycles in type generation that, although stopped by the
+    /// generation budget, nevertheless waste fuzzing time. For instance, if
+    /// `A` is only produced as a property of `B`, which has no producer, then
+    /// `B` will be generated from its properties, among which is `A`.
+    private func removeProducersThatCannotBeProduced() {
+        var producibleGroups = Set<String>()
+        /// Inserts the group of `type`, and its parents, into `producibleGroups`.
+        /// Returns whether the group was inserted, i.e. it is an object group that
+        /// was not already known to be producible.
+        @discardableResult
+        func insertProducibleGroup(of type: ILType) -> Bool {
+            guard var name = type.group, groups[name] != nil else { return false }
+            let inserted = producibleGroups.insert(name).inserted
+            while let parent = groups[name]?.parent {
+                producibleGroups.insert(parent)
+                name = parent
+            }
+            return inserted
+        }
+
+        // A group whose instances are produced by a method or a property of a
+        // group that can be produced can be produced as well. Global builtins
+        // have an empty group name.
+        func canBeProduced(owner: String) -> Bool {
+            owner.isEmpty || producibleGroups.contains(owner)
+        }
+
+        for type in builtinTypes.values {
+            insertProducibleGroup(of: type.signature?.outputType ?? type)
+        }
+        for generator in fuzzer.codeGenerators {
+            generator.produces.forEach { insertProducibleGroup(of: $0.type) }
+        }
+        for group in groups.values where group.constructorPath != nil {
+            insertProducibleGroup(of: group.instanceType)
+        }
+        producibleGroups.formUnion(producingGenerators.keys)
+
+        let producers =
+            producingMethods.map { ($0.key, $0.value.map(\.group)) }
+            + producingProperties.map { ($0.key, $0.value.map(\.group)) }
+        var changed = true
+        while changed {
+            changed = false
+            for (type, owners) in producers {
+                if !owners.contains(where: canBeProduced) {
+                    continue
+                }
+                if insertProducibleGroup(of: type) {
+                    changed = true
+                }
+            }
+        }
+
+        producingMethods = producingMethods.mapValues {
+            $0.filter { canBeProduced(owner: $0.group) }
+        }
+        producingProperties = producingProperties.mapValues {
+            $0.filter { canBeProduced(owner: $0.group) }
+        }
     }
 
     func checkConstructorAvailability() {
@@ -1331,8 +1402,8 @@ extension ILType {
         + ILType.object(
             ofGroup: "RegExp",
             withProperties: [
-                "flags", "dotAll", "global", "ignoreCase", "multiline", "source", "sticky",
-                "unicode",
+                "flags", "dotAll", "global", "hasIndices", "ignoreCase", "lastIndex", "multiline",
+                "source", "sticky", "unicode", "unicodeSets",
             ], withMethods: ["compile", "exec", "test"])
 
     /// Type of a JavaScript Symbol.
@@ -1386,11 +1457,18 @@ extension ILType {
     public static let jsIterator =
         ILType.iterable()
         + ILType.object(
-            ofGroup: "Iterator", withProperties: ["value", "done"],
+            ofGroup: "Iterator",
             withMethods: [
                 "next", "return", "throw", "map", "filter", "take", "drop", "flatMap", "reduce",
-                "toArray", "forEach", "some", "every", "find", "join", "includes",
+                "toArray", "forEach", "some", "every", "find", "join", "includes", "chunks",
+                "windows",
             ])
+
+    /// Type of an iterator result object, returned by next(), return() and throw() of builtin
+    /// iterators and generators. Self-built object literals with "done" and "value" properties
+    /// don't have this type, since the JSTyper assigns them their own object group.
+    public static let jsIteratorResult = ILType.object(
+        ofGroup: "IteratorResult", withProperties: ["done", "value"])
 
     /// Type of the JavaScript Iterator constructor builtin.
     public static let jsIteratorConstructor = ILType.object(
@@ -2061,6 +2139,9 @@ extension ILType {
             "timeZoneId", "instant", "plainDateTimeISO", "zonedDateTimeISO", "plainDateISO",
             "plainTimeISO",
         ])
+
+    // Code which can be evaluated in a realm
+    public static let realmCodeString = object(ofGroup: "RealmCodeString")
 }
 
 extension ObjectGroup {
@@ -2191,11 +2272,14 @@ extension ObjectGroup {
             "flags": .string,
             "dotAll": .boolean,
             "global": .boolean,
+            "hasIndices": .boolean,
             "ignoreCase": .boolean,
+            "lastIndex": .integer,
             "multiline": .boolean,
             "source": .string,
             "sticky": .boolean,
             "unicode": .boolean,
+            "unicodeSets": .boolean,
         ],
         methods: [
             "compile": [.string] => .jsRegExp,
@@ -2306,17 +2390,18 @@ extension ObjectGroup {
         methods: [:]
     )
 
+    static let jsIteratorWindowsUndersizedEnum = ILType.enumeration(
+        ofName: "IteratorWindowsUndersized",
+        withValues: ["only-full", "allow-partial"])
+
     public static let jsIterator = ObjectGroup(
         name: "Iterator",
         instanceType: .jsIterator,
-        properties: [
-            "done": .boolean,
-            "value": .jsAnything,
-        ],
+        properties: [:],
         methods: [
-            "next": [.opt(.jsAnything)] => .object(withProperties: ["done", "value"]),
-            "return": [.opt(.jsAnything)] => .object(withProperties: ["done", "value"]),
-            "throw": [.opt(.jsAnything)] => .object(withProperties: ["done", "value"]),
+            "next": [.opt(.jsAnything)] => .jsIteratorResult,
+            "return": [.opt(.jsAnything)] => .jsIteratorResult,
+            "throw": [.opt(.jsAnything)] => .jsIteratorResult,
             "map": [.function()] => .jsIterator,
             "filter": [.function()] => .jsIterator,
             "take": [.integer] => .jsIterator,
@@ -2330,6 +2415,8 @@ extension ObjectGroup {
             "find": [.function()] => .jsAnything,
             "join": [.opt(.string)] => .jsString,
             "includes": [.jsAnything, .opt(.integer)] => .boolean,
+            "chunks": [.integer] => .jsIterator,
+            "windows": [.integer, .opt(jsIteratorWindowsUndersizedEnum)] => .jsIterator,
         ]
     )
 
@@ -2355,14 +2442,24 @@ extension ObjectGroup {
         ]
     )
 
+    public static let jsIteratorResult = ObjectGroup(
+        name: "IteratorResult",
+        instanceType: .jsIteratorResult,
+        properties: [
+            "done": .boolean,
+            "value": .jsAnything,
+        ],
+        methods: [:]
+    )
+
     public static let jsGenerators = ObjectGroup(
         name: "Generator",
         instanceType: .jsGenerator,
         properties: [:],
         methods: [
-            "next": [.opt(.jsAnything)] => .object(withProperties: ["done", "value"]),
-            "return": [.opt(.jsAnything)] => .object(withProperties: ["done", "value"]),
-            "throw": [.opt(.jsAnything)] => .object(withProperties: ["done", "value"]),
+            "next": [.opt(.jsAnything)] => .jsIteratorResult,
+            "return": [.opt(.jsAnything)] => .jsIteratorResult,
+            "throw": [.opt(.jsAnything)] => .jsIteratorResult,
         ]
     )
 
@@ -2371,9 +2468,9 @@ extension ObjectGroup {
         instanceType: .jsAsyncGenerator,
         properties: [:],
         methods: [
-            "next": [.opt(.jsAnything)] => .jsPromise(),
-            "return": [.opt(.jsAnything)] => .jsPromise(),
-            "throw": [.opt(.jsAnything)] => .jsPromise(),
+            "next": [.opt(.jsAnything)] => .jsPromise(resolvingTo: .jsIteratorResult),
+            "return": [.opt(.jsAnything)] => .jsPromise(resolvingTo: .jsIteratorResult),
+            "throw": [.opt(.jsAnything)] => .jsPromise(resolvingTo: .jsIteratorResult),
         ]
     )
 
@@ -3572,7 +3669,7 @@ extension ObjectGroup {
             "buffer": .jsArrayBuffer | .jsSharedArrayBuffer
         ],
         methods: [
-            "grow": [.number] => .number,
+            "grow": [.plain(.number | .bigint)] => (.number | .bigint),
             "toResizableBuffer": [] => (.jsArrayBuffer | .jsSharedArrayBuffer),
             "toFixedLengthBuffer": [] => (.jsArrayBuffer | .jsSharedArrayBuffer),
         ]
@@ -4323,6 +4420,10 @@ extension ObjectGroup {
     // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/DateTimeFormat/DateTimeFormat#parameters
     fileprivate static let jsTemporalToLocaleStringSettings = ILType.jsAnything
     fileprivate static let jsTemporalZonedOptions = ILType.jsAnything
+
+    public static let realmCodeString = ObjectGroup(
+        name:
+            "RealmCodeString", instanceType: .realmCodeString, properties: [:], methods: [:])
 }
 
 extension OptionsBag {

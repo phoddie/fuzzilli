@@ -50,6 +50,25 @@ private func generateBranchOnCast(
     }
 }
 
+private func chooseWasmFunctionSignatureDef(in b: ProgramBuilder) -> Variable {
+    let isJsCompatible = probability(0.9)
+    if probability(0.9),
+        let typeGroupSignature = b.randomWasmFunctionSignatureTypeDef(
+            isJsCompatible: isJsCompatible)
+    {
+        // Unlike ad hoc signatures, signature types defined in type groups can have
+        // super and sub types.
+        return typeGroupSignature
+    } else {
+        // TODO(mliedtke): If we want to allow non-nullable types, we'll need to ensure
+        // that we are able to also generate them in all cases and contexts.
+        let (signature, indexTypes) = b.randomWasmGcSignature(
+            allowNonNullable: false, isJsCompatible: isJsCompatible)
+        return b.wasmDefineAdHocSignatureType(
+            signature: signature, indexTypes: indexTypes)
+    }
+}
+
 public func wasmCodeGenerators(enableCustomDescriptors: Bool) -> [CodeGenerator] {
     return WasmCodeGenerators
         + [wasmTypeGroupWithAllTypesGenerator(withCustomDescriptors: enableCustomDescriptors)]
@@ -78,6 +97,7 @@ private func wasmTypeGroupWithAllTypesGenerator(withCustomDescriptors: Bool) -> 
 
     return CodeGenerator(
         "WasmTypeGroupWithAllTypesGenerator",
+        useInPrefix: true,
         [
             GeneratorStub(
                 "WasmTypeGroupBeginGenerator",
@@ -103,7 +123,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
     CodeGenerator(
         "WasmGlobalGenerator",
         inContext: .single(.javascript),
-        produces: [.object(ofGroup: "WasmGlobal")], useInPrefix: true
+        produces: [ObjectGroup.jsWasmGlobal.instanceType], useInPrefix: true
     ) { b in
         b.createWasmGlobal(
             value: b.randomWasmGlobal(forContext: .javascript), isMutable: probability(0.5))
@@ -112,21 +132,24 @@ public let WasmCodeGenerators: [CodeGenerator] = [
     CodeGenerator(
         "WasmMemoryGenerator",
         inContext: .single(.javascript),
-        produces: [.object(ofGroup: "WasmMemory")], useInPrefix: true
+        produces: [ObjectGroup.jsWasmMemory.instanceType], useInPrefix: true
     ) { b in
         let minPages = Int.random(in: 0..<10)
         let isShared = probability(0.5)
+        let isMemory64 = probability(0.5)
         var maxPages: Int? = nil
         if isShared || probability(0.5) {
-            maxPages = Int.random(in: minPages...WasmConstants.specMaxWasmMem32Pages)
+            maxPages = Int.random(
+                in: minPages...WasmConstants.specMaxWasmMemPages(isMemory64: isMemory64))
         }
-        b.createWasmMemory(minPages: minPages, maxPages: maxPages, isShared: isShared)
+        b.createWasmMemory(
+            minPages: minPages, maxPages: maxPages, isShared: isShared, isMemory64: isMemory64)
     },
 
     CodeGenerator(
         "WasmTableGenerator",
         inContext: .single(.javascript),
-        produces: [.object(ofGroup: "WasmTable")], useInPrefix: true
+        produces: [ObjectGroup.wasmTable.instanceType], useInPrefix: true
     ) { b in
         let elementType: ILType = chooseUniform(from: [
             .wasmFuncRef(), .wasmExternRef(), .wasmI31Ref(), .wasmAnyRef(), .wasmEqRef(),
@@ -163,13 +186,31 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                 inContext: .single(.javascript),
                 provides: [.wasm]
             ) { b in
+                // Generate a type group if none is in scope so that WasmGC operations have type
+                // definitions available if needed.
+                if !b.hasVisibleVariables || b.randomWasmTypeDef() == nil {
+                    b.wasmDefineTypeGroup {
+                        b.buildRecursive(n: 5)
+                    }
+                }
                 b.emit(BeginWasmModule())
             },
             GeneratorStub(
                 "WasmModuleEndGenerator",
-                inContext: .single(.wasm)
+                inContext: .single(.wasm),
+                produces: [.object(ofGroup: "_fuzz_WasmExports0")]
             ) { b in
                 let module = b.currentWasmModule
+                let shouldCallExports = probability(0.5)
+                // Most modules should have at least one function.
+                if (shouldCallExports || probability(0.5)) && module.getExportedMethods().isEmpty {
+                    module.addWasmFunction(signature: chooseWasmFunctionSignatureDef(in: b)) {
+                        function, _, _ in
+                        b.buildRecursive(n: defaultWasmFunctionCodeGenerationAmount)
+                        return function.signature.outputTypes.map(function.findOrGenerateWasmVar)
+                    }
+                }
+
                 let startFunction = Bool.random() ? nil : b.randomWasmStartFunction()
 
                 if let startFunction {
@@ -178,7 +219,17 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                     b.emit(EndWasmModule(hasStartFunction: false))
                 }
 
-                module.loadExports()
+                let exports = module.loadExports()
+                if shouldCallExports,
+                    let (methodName, signature) = module.getExportedMethods().randomElement()
+                {
+                    // Hide exports so recursive code generation during argument generation cannot
+                    // reassign it and clobber its _fuzz_WasmExports type.
+                    b.hide(exports)
+                    let args = b.findOrGenerateArguments(forSignature: signature)
+                    b.unhide(exports)
+                    b.callMethod(methodName, on: exports, withArgs: args)
+                }
             },
         ]),
 
@@ -225,21 +276,31 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             as? WasmArrayTypeDescription
         {
             let function = b.currentWasmModule.currentWasmFunction
-            let hasElement =
-                b.findVariable { b.type(of: $0).Is(typeDesc.elementType.unpacked()) } != nil
-            let isDefaultable = typeDesc.elementType.isWasmDefaultable
-            if hasElement && (!isDefaultable || probability(0.5)) {
-                let elements = (0..<Int.random(in: 0...10)).map { _ in
-                    b.findVariable { b.type(of: $0).Is(typeDesc.elementType.unpacked()) }!
+            let elementType = typeDesc.elementType.unpacked()
+            var choices: [() -> Void] = []
+            if let element = b.randomVariable(ofType: elementType) {
+                choices.append {
+                    let elements = (0..<Int.random(in: 0...10)).map { _ in
+                        b.randomVariable(ofType: elementType)!
+                    }
+                    function.wasmArrayNewFixed(arrayType: arrayType, elements: elements)
                 }
-                function.wasmArrayNewFixed(arrayType: arrayType, elements: elements)
-            } else if isDefaultable {
-                function.wasmArrayNewDefault(
-                    arrayType: arrayType,
-                    size: function.consti32(Int32(b.randomSize(upTo: 0x1000))))
-            } else {
+                choices.append {
+                    let size = function.consti32(Int32(b.randomSize(upTo: 0x1000)))
+                    function.wasmArrayNew(arrayType: arrayType, element: element, size: size)
+                }
+            }
+            if typeDesc.elementType.isWasmDefaultable {
+                choices.append {
+                    let size = function.consti32(Int32(b.randomSize(upTo: 0x1000)))
+                    function.wasmArrayNewDefault(arrayType: arrayType, size: size)
+                }
+            }
+            if choices.isEmpty {
                 // Not defaultable and doesn't have an element available, so construct empty array.
                 function.wasmArrayNewFixed(arrayType: arrayType, elements: [])
+            } else {
+                chooseUniform(from: choices)()
             }
         }
     },
@@ -366,6 +427,111 @@ public let WasmCodeGenerators: [CodeGenerator] = [
         // TODO(mliedtke): Track array length and use other indices as well.
         let index = function.consti32(0)
         function.wasmArraySet(array: array, index: index, element: element)
+    },
+
+    CodeGenerator(
+        "WasmArrayInitDataGenerator", inContext: .single(.wasmFunction),
+        inputs: .requiredComplex(
+            .init(.anyNonNullableIndexRef, .IsWasmArray), .init(.wasmDataSegment()))
+    ) { b, _, dataSegment in
+        let dataSegmentTypeInfo = b.type(of: dataSegment).wasmDataSegmentType!
+        if dataSegmentTypeInfo.isDropped {
+            return
+        }
+
+        // array.init_data requires a mutable array with non-reference elements.
+        let maybeArray = b.findVariable { v in
+            guard
+                let refType = b.type(of: v).wasmReferenceType,
+                !refType.nullability,
+                case .Index(let desc, _) = refType.kind,
+                let arrayType = desc.get() as? WasmArrayTypeDescription
+            else {
+                return false
+            }
+            return arrayType.mutability && !arrayType.elementType.isWasmReferenceType
+        }
+        guard let array = maybeArray else { return }
+
+        guard case .Index(let desc, _) = b.type(of: array).wasmReferenceType!.kind,
+            let arrayType = desc.get() as? WasmArrayTypeDescription
+        else {
+            fatalError("unreachable: array.init_data input not an array")
+        }
+
+        let elementByteSize = arrayType.elementType.wasmByteSize!
+        let function = b.currentWasmModule.currentWasmFunction
+
+        // TODO(mliedtke): Track array length and use other indices as well.
+        let arrayIndex = function.consti32(0)
+
+        let segmentLength = Int64(dataSegmentTypeInfo.segmentLength)
+        let dataOffsetValue = b.randomNonNegativeIndex(upTo: segmentLength)
+        let dataOffset = function.consti32(Int32(dataOffsetValue))
+
+        let maxElements = max(0, (segmentLength - dataOffsetValue) / Int64(elementByteSize))
+        var size = function.consti32(Int32(b.randomSize(upTo: min(maxElements, 0x1000))))
+        // The array length is not tracked statically, so in most cases clamp the size to the
+        // array length at runtime to avoid traps.
+        if probability(0.9) {
+            let arrayLength = function.wasmArrayLen(array)
+            let fits = function.wasmi32CompareOp(size, arrayLength, using: .Le_u)
+            size = function.wasmSelect(on: fits, trueValue: size, falseValue: arrayLength)
+        }
+
+        function.wasmArrayInitData(
+            array: array, arrayIndex: arrayIndex, dataSegment: dataSegment,
+            dataOffset: dataOffset, size: size)
+    },
+
+    CodeGenerator(
+        "WasmArrayInitElemGenerator", inContext: .single(.wasmFunction),
+        inputs: .requiredComplex(
+            .init(.anyNonNullableIndexRef, .IsWasmArray), .init(.wasmElementSegment()))
+    ) { b, _, elementSegment in
+        let elementSegmentTypeInfo = b.type(of: elementSegment).wasmElementSegmentType!
+        if elementSegmentTypeInfo.isDropped {
+            return
+        }
+
+        // array.init_elem requires a mutable array. Element segments currently only hold funcrefs,
+        // so the array's element type must also be funcref.
+        // TODO(bettscheider): Support non-funcref element segments and arrays in array.init_elem.
+        let maybeArray = b.findVariable { v in
+            guard
+                let refType = b.type(of: v).wasmReferenceType,
+                !refType.nullability,
+                case .Index(let desc, _) = refType.kind,
+                let arrayType = desc.get() as? WasmArrayTypeDescription
+            else {
+                return false
+            }
+            return arrayType.mutability && arrayType.elementType == .wasmFuncRef()
+        }
+        guard let array = maybeArray else { return }
+
+        let function = b.currentWasmModule.currentWasmFunction
+
+        // TODO(mliedtke): Track array length and use other indices as well.
+        let arrayIndex = function.consti32(0)
+
+        let segmentLength = Int64(elementSegmentTypeInfo.segmentLength)
+        let elementOffsetValue = b.randomNonNegativeIndex(upTo: segmentLength)
+        let elementOffset = function.consti32(Int32(elementOffsetValue))
+
+        let maxElements = segmentLength - elementOffsetValue
+        var size = function.consti32(Int32(b.randomSize(upTo: min(maxElements, 0x1000))))
+        // The array length is not tracked statically, so in most cases clamp the size to the
+        // array length at runtime to avoid traps.
+        if probability(0.9) {
+            let arrayLength = function.wasmArrayLen(array)
+            let fits = function.wasmi32CompareOp(size, arrayLength, using: .Le_u)
+            size = function.wasmSelect(on: fits, trueValue: size, falseValue: arrayLength)
+        }
+
+        function.wasmArrayInitElem(
+            array: array, arrayIndex: arrayIndex, elementSegment: elementSegment,
+            elementOffset: elementOffset, size: size)
     },
 
     CodeGenerator(
@@ -736,10 +902,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
             maxPages = nil
         } else {
             maxPages = Int.random(
-                in:
-                    minPages...(isMemory64
-                    ? WasmConstants.specMaxWasmMem64Pages
-                    : WasmConstants.specMaxWasmMem32Pages))
+                in: minPages...WasmConstants.specMaxWasmMemPages(isMemory64: isMemory64))
         }
         module.addMemory(
             minPages: minPages, maxPages: maxPages, isShared: isShared, isMemory64: isMemory64)
@@ -1791,20 +1954,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                 inContext: .single(.wasm),
                 provides: [.wasmFunction]
             ) { b in
-                let module = b.currentWasmModule
-                let signatureDef: Variable
-                if probability(0.9), let typeGroupSignature = b.randomWasmFunctionSignatureTypeDef()
-                {
-                    // Unlike ad hoc signatures, signature types defined in type groups can have
-                    // super and sub types.
-                    signatureDef = typeGroupSignature
-                } else {
-                    // TODO(mliedtke): If we want to allow non-nullable types, we'll need to ensure
-                    // that we are able to also generate them in all cases and contexts.
-                    let (signature, indexTypes) = b.randomWasmGcSignature(allowNonNullable: false)
-                    signatureDef = b.wasmDefineAdHocSignatureType(
-                        signature: signature, indexTypes: indexTypes)
-                }
+                let signatureDef = chooseWasmFunctionSignatureDef(in: b)
                 let signature = b.type(of: signatureDef).wasmFunctionSignatureDefSignature
                 b.emit(
                     BeginWasmFunction(parameterCount: signature.parameterTypes.count),
@@ -2039,7 +2189,8 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                 b.runtimeData.push("loopCounter", loopCtr)
                 let signature = b.wasmDefineAdHocSignatureType(signature: [] => [])
                 b.runtimeData.push("loopSignature", signature)
-                b.emit(WasmBeginLoop(with: [] => []), withInputs: [signature])
+                let loopBegin = b.emit(WasmBeginLoop(with: [] => []), withInputs: [signature])
+                b.runtimeData.push("loopLabel", loopBegin.innerOutput(0))
                 // Increase loop counter.
                 let result = function.wasmi32BinOp(
                     loopCtr, function.consti32(1), binOpKind: .Sub)
@@ -2053,6 +2204,9 @@ public let WasmCodeGenerators: [CodeGenerator] = [
                 let loopCtr = b.runtimeData.pop("loopCounter")
                 // Backedge of loop, we continue if it is not equal to zero.
                 let isNotZero = function.wasmi32CompareOp(loopCtr, function.consti32(0), using: .Ne)
+                function.wasmBranchIf(
+                    isNotZero, to: b.runtimeData.pop("loopLabel"),
+                    hint: b.randomWasmBranchHint())
                 b.emit(
                     WasmEndLoop(outputCount: 0), withInputs: [b.runtimeData.pop("loopSignature")])
             },
@@ -2250,7 +2404,9 @@ public let WasmCodeGenerators: [CodeGenerator] = [
         let function = b.currentWasmModule.currentWasmFunction
         // The condition is an i32, so we should always find at least that one as a possible input.
         let trueValue = b.randomVariable(ofType: .wasmPrimitive)!
-        let falseValue = b.randomVariable(ofType: b.type(of: trueValue))!
+        let falseType =
+            b.type(of: trueValue).wasmReferenceType?.kind.topType() ?? b.type(of: trueValue)
+        let falseValue = b.randomVariable(ofType: falseType)!
         function.wasmSelect(
             on: condition, trueValue: trueValue, falseValue: falseValue)
     },
@@ -2620,6 +2776,14 @@ public let WasmCodeGenerators: [CodeGenerator] = [
     },
 
     CodeGenerator(
+        "WasmSimdShuffleGenerator", inContext: .single(.wasmFunction),
+        inputs: .required(.wasmSimd128, .wasmSimd128), produces: [.wasmSimd128]
+    ) { b, lhs, rhs in
+        let function = b.currentWasmModule.currentWasmFunction
+        function.wasmSimdShuffle(lhs, rhs, WasmSimdShuffle.randomLaneMask())
+    },
+
+    CodeGenerator(
         "WasmSimd128IntegerUnOpGenerator", inContext: .single(.wasmFunction),
         inputs: .required(.wasmSimd128), produces: []
     ) { b, input in
@@ -2827,7 +2991,7 @@ public let WasmCodeGenerators: [CodeGenerator] = [
         inContext: .single(.javascript),
         inputs: .required(.object(ofGroup: "WasmMemory"))
     ) { b, memory in
-        b.callMethod("grow", on: memory, withArgs: [b.loadInt(Int64.random(in: 0...10))])
+        b.jsGrowWasmMemory(memory)
     },
 
     CodeGenerator(
@@ -2836,10 +3000,21 @@ public let WasmCodeGenerators: [CodeGenerator] = [
         inputs: .required(.wasmi64, .wasmi64, .wasmi64, .wasmi64),
         produces: [.wasmi64, .wasmi64]
     ) { b, lo1, hi1, lo2, hi2 in
-        b.currentWasmModule.currentWasmFunction.wasmi64WideBinOp(
-            lo1, hi1, lo2, hi2, op: chooseUniform(from: WasmWideBinaryOpKind.allCases))
+        let function = b.currentWasmModule.currentWasmFunction
+        if probability(0.1) {
+            // Generate chained 3-way 64-bit addition with zero high inputs (Word64Add3Op).
+            let zero = function.consti64(0)
+            let inner = function.wasmi64WideBinOp(lo1, zero, lo2, zero, op: .add128)
+            if Bool.random() {
+                function.wasmi64WideBinOp(inner[0], inner[1], hi1, zero, op: .add128)
+            } else {
+                function.wasmi64WideBinOp(hi1, zero, inner[0], inner[1], op: .add128)
+            }
+        } else {
+            function.wasmi64WideBinOp(
+                lo1, hi1, lo2, hi2, op: chooseUniform(from: WasmWideBinaryOpKind.allCases))
+        }
     },
-
     CodeGenerator(
         "Wasmi64WideMulOpGenerator",
         inContext: .single(.wasmFunction),
@@ -2963,29 +3138,7 @@ private let wasmSignatureTypeGenerator = {
         }
 
         // Define signature type without super type
-        let typeCount = Int.random(in: 0...10)
-        let returnCount = Int.random(in: 0...typeCount)
-        let parameterCount = typeCount - returnCount
-
-        var indexTypes: [Variable] = []
-        let chooseType = {
-            if let elementType = b.randomWasmTypeDef(),
-                probability(0.25)
-            {
-                let nullability =
-                    b.type(of: elementType).wasmTypeDefinition!.description
-                    == .selfReference || probability(0.5)
-                indexTypes.append(elementType)
-                let isExact = b.fuzzer.config.enableCustomDescriptors && probability(0.5)
-                return ILType.wasmRef(.Index(isExact: isExact), nullability: nullability)
-            } else {
-                // TODO(mliedtke): Extend list with abstract heap types.
-                return chooseUniform(from: ILType.wasmNonRefValueTypes)
-            }
-        }
-        let signature =
-            (0..<parameterCount).map { _ in chooseType() }
-            => (0..<returnCount).map { _ in chooseType() }
+        let (signature, indexTypes) = b.randomWasmGcSignature(isJsCompatible: probability(0.9))
         b.wasmDefineSignatureType(signature: signature, indexTypes: indexTypes, isFinal: isFinal)
     }
 }
@@ -3019,6 +3172,26 @@ private let wasmCustomDescriptorsStructTypesGenerator = {
 private let wasmCustomDescriptorsCodeGenerators: [CodeGenerator] = [
     CodeGenerator(
         "WasmCustomDescriptorsStructTypesGenerator", [wasmCustomDescriptorsStructTypesGenerator()]),
+
+    CodeGenerator(
+        "WasmJSInteropConfigureAllArrayTypesGenerator",
+        producesComplex: [
+            .init(.wasmTypeDef(), .IsWasmCanonicalExternRefArray),
+            .init(.wasmTypeDef(), .IsWasmCanonicalFuncRefArray),
+            .init(.wasmTypeDef(), .IsWasmCanonicalPackedI8Array),
+        ],
+        useInPrefix: true
+    ) { b in
+        b.wasmDefineTypeGroup {
+            [b.wasmDefineArrayType(elementType: .wasmExternRef(), mutability: true, isFinal: true)]
+        }
+        b.wasmDefineTypeGroup {
+            [b.wasmDefineArrayType(elementType: .wasmFuncRef(), mutability: true, isFinal: true)]
+        }
+        b.wasmDefineTypeGroup {
+            [b.wasmDefineArrayType(elementType: .wasmPackedI8, mutability: true, isFinal: true)]
+        }
+    },
 
     CodeGenerator(
         "WasmRefGetDescGenerator", inContext: .single(.wasmFunction),

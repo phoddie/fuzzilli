@@ -855,6 +855,12 @@ message BeginCodeString {
 message EndCodeString {
 }
 
+message BeginRealmCodeString {
+}
+
+message EndRealmCodeString {
+}
+
 message BeginBlockStatement {
 }
 
@@ -1244,7 +1250,7 @@ enum WasmMemoryLoadType {
 
 message WasmMemoryLoad {
   WasmMemoryLoadType loadType = 1;
-  int64 staticOffset = 2;
+  uint64 staticOffset = 2;
 }
 
 enum WasmMemoryStoreType {
@@ -1262,7 +1268,7 @@ enum WasmMemoryStoreType {
 
 message WasmMemoryStore {
   WasmMemoryStoreType storeType = 1;
-  int64 staticOffset = 2;
+  uint64 staticOffset = 2;
 }
 
 message WasmMemorySize {
@@ -1409,6 +1415,10 @@ message ConstSimd128 {
     repeated uint32 value = 1;
 }
 
+message WasmSimdShuffle {
+    repeated uint32 value = 1;
+}
+
 message WasmSimd128Compare {
     uint32 shape = 1;
     uint32 compareOperator = 2;
@@ -1496,7 +1506,7 @@ enum WasmSimdStoreLaneKind {
 
 message WasmSimdStoreLane {
   WasmSimdStoreLaneKind kind = 1;
-  int64 staticOffset = 2;
+  uint64 staticOffset = 2;
   uint32 lane = 3;
 }
 
@@ -1509,7 +1519,7 @@ enum WasmSimdLoadLaneKind {
 
 message WasmSimdLoadLane {
   WasmSimdLoadLaneKind kind = 1;
-  int64 staticOffset = 2;
+  uint64 staticOffset = 2;
   uint32 lane = 3;
 }
 
@@ -1531,7 +1541,7 @@ enum WasmSimdLoadKind {
 
 message WasmSimdLoad {
   WasmSimdLoadKind kind = 1;
-  int64 staticOffset = 2;
+  uint64 staticOffset = 2;
 }
 
 
@@ -1705,13 +1715,13 @@ enum WasmMemoryOrdering {
 
 message WasmAtomicLoad {
   WasmAtomicLoadType loadType = 1;
-  int64 offset = 2;
+  uint64 offset = 2;
   WasmMemoryOrdering ordering = 3;
 }
 
 message WasmAtomicStore {
   WasmAtomicStoreType storeType = 1;
-  int64 offset = 2;
+  uint64 offset = 2;
   WasmMemoryOrdering ordering = 3;
 }
 
@@ -1762,7 +1772,7 @@ enum WasmAtomicRMWType {
 
 message WasmAtomicRMW {
     WasmAtomicRMWType op = 1;
-    int64 offset = 2;
+    uint64 offset = 2;
     WasmMemoryOrdering ordering = 3;
 }
 
@@ -1778,7 +1788,7 @@ enum WasmAtomicCmpxchgType {
 
 message WasmAtomicCmpxchg {
     WasmAtomicCmpxchgType op = 1;
-    int64 offset = 2;
+    uint64 offset = 2;
     WasmMemoryOrdering ordering = 3;
 }
 
@@ -1821,6 +1831,15 @@ message WasmArrayNewData {
 }
 
 message WasmArrayNewElem {
+}
+
+message WasmArrayInitData {
+}
+
+message WasmArrayInitElem {
+}
+
+message WasmArrayNew {
 }
 
 message BeginBundleScript {
@@ -1978,3 +1997,5 @@ message WasmJSStringCompare {}
 message WasmStringConstant {
     string value = 1;
 }
+
+message WasmJSPrototypesConfigureAll {}

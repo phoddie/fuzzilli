@@ -56,9 +56,6 @@ public class JavaScriptLifter: Lifter {
     /// This environment is used if we need to re-type a program before we compile Wasm code.
     private var environment: JavaScriptEnvironment
 
-    /// Counter to assist the lifter in detecting nested CodeStrings
-    private var codeStringNestingLevel = 0
-
     /// Force emission of variables even if the result is unused.
     private let alwaysEmitVariables: Bool
 
@@ -192,6 +189,14 @@ public class JavaScriptLifter: Lifter {
 
         if options.contains(.includeComments), let header = program.comments.at(.header) {
             w.emitComment(header)
+        }
+
+        let hasPrefixScript =
+            !prefix.isEmpty || needToSupportExploration || needToSupportProbing
+            || needToSupportFixup || needToSupportWasmProxy
+        if program.code.isBundle && hasPrefixScript {
+            // Put the profile prefix and the prefixCodes below into a separate bundle script at the start.
+            w.emitBundleScriptStart()
         }
 
         w.emitBlock(prefix)
@@ -813,11 +818,7 @@ public class JavaScriptLifter: Lifter {
                     let VALUE = input(i - 1)
                     parts.append("${\(VALUE)}\(op.parts[i])")
                 }
-                // See BeginCodeString case.
-                let count = Int(pow(2, Double(codeStringNestingLevel))) - 1
-                let escapeSequence = String(repeating: "\\", count: count)
-                let expr = TemplateLiteral.new(
-                    "\(escapeSequence)`" + parts.joined() + "\(escapeSequence)`")
+                let expr = TemplateLiteral.new("`" + parts.joined() + "`")
                 w.assign(expr, to: instr.output)
 
             case .getProperty(let op):
@@ -1155,7 +1156,7 @@ public class JavaScriptLifter: Lifter {
                     input = NumberLiteral.new("(\(input.text))")
                 }
                 if op.op.isPostfix {
-                    expr = UnaryExpression.new() + input + op.op.token
+                    expr = PostfixExpression.new() + input + op.op.token
                 } else {
                     expr = UnaryExpression.new() + op.op.token + input
                 }
@@ -1653,23 +1654,31 @@ public class JavaScriptLifter: Lifter {
                 let VALUE = input(0)
                 w.emit("throw \(VALUE);")
 
-            case .beginCodeString:
-                // This power series (2**n -1) is used to generate a valid escape sequence for nested template literals.
-                // Here n represents the nesting level.
-                let count = Int(pow(2, Double(codeStringNestingLevel))) - 1
-                let ESCAPE = String(repeating: "\\", count: count)
+            case .beginCodeString,
+                .beginRealmCodeString:
                 let V = w.declare(instr.output)
                 let LET = w.declarationKeyword(for: instr.output)
-                w.emit("\(LET) \(V) = \(ESCAPE)`")
+                w.emit("\(LET) \(V) = `")
                 w.enterNewBlock()
-                codeStringNestingLevel += 1
 
-            case .endCodeString:
-                codeStringNestingLevel -= 1
+                // Set a temporary output buffer so that we can escape the contents of the code
+                // string correctly.
+                w.pushTemporaryOutputBuffer(initialIndentionLevel: 0)
+
+            case .endCodeString,
+                .endRealmCodeString:
+                w.emitPendingExpressions()
+
+                // Escape \, ` and ${ inside the code string. Use .literal so that the characters
+                // are matched also when they're followed by a combining character.
+                let code = w.popTemporaryOutputBuffer()
+                    .replacingOccurrences(of: "\\", with: "\\\\", options: .literal)
+                    .replacingOccurrences(of: "`", with: "\\`", options: .literal)
+                    .replacingOccurrences(of: "${", with: "\\${", options: .literal)
+                w.emit(code)
+
                 w.leaveCurrentBlock()
-                let count = Int(pow(2, Double(codeStringNestingLevel))) - 1
-                let ESCAPE = String(repeating: "\\", count: count)
-                w.emit("\(ESCAPE)`;")
+                w.emit("`;")
 
             case .beginBlockStatement:
                 let prefix = w.labelPrefix(for: instr.innerOutput)
@@ -1681,7 +1690,7 @@ public class JavaScriptLifter: Lifter {
                 w.emit("}")
 
             case .beginBundleScript:
-                w.emitRaw("// JS_BUNDLE_SCRIPT")
+                w.emitBundleScriptStart()
 
             case .endBundleScript:
                 break
@@ -1826,10 +1835,12 @@ public class JavaScriptLifter: Lifter {
                 let V = w.declare(instr.output, as: "v\(instr.output.number)")
                 // TODO: support a better diagnostics mode which stores the .wasm binary file alongside the samples.
                 do {
-                    let (bytecode, importRefs, didUseJSStringBuiltins, didImportStringConstants) =
+                    // The typer has already analyzed this EndWasmModule instruction above.
+                    let moduleInterface = typer!.wasmModuleInterface(of: instr.output)!
+                    let (bytecode, importRefs, usedBuiltins, didImportStringConstants) =
                         try WasmLifter(
                             withTyper: typer!, withWasmCode: wasmInstructions,
-                            startFunction: startFunction
+                            moduleInterface: moduleInterface, startFunction: startFunction
                         ).lift()
                     // Get and check that we have the imports here as expressions and fail otherwise.
                     let imports: [(Variable, Expression)] = try importRefs.map { ref in
@@ -1847,8 +1858,9 @@ public class JavaScriptLifter: Lifter {
                     w.leaveCurrentBlock()
 
                     var options: [String] = []
-                    if didUseJSStringBuiltins {
-                        options.append("builtins: ['js-string']")
+                    if !usedBuiltins.isEmpty {
+                        let builtinsList = usedBuiltins.map { "'\($0)'" }.joined(separator: ", ")
+                        options.append("builtins: [\(builtinsList)]")
                     }
                     if didImportStringConstants {
                         options.append("importedStringConstants: '\"'")
@@ -1906,9 +1918,10 @@ public class JavaScriptLifter: Lifter {
                 liftByteArray(op.bytes, to: &w)
                 w.leaveCurrentBlock()
                 // TODO(rezvan, mliedtke): Support string constants in the binaryen integration.
-                // We always include 'js-string' here because we don't know if the builtins are used.
+                // We always include 'js-string' and 'js-prototypes' here because we don't know if
+                // the builtins are used.
                 w.emit(
-                    "]), { builtins: ['js-string'] }), fuzzing_imports);"
+                    "]), { builtins: ['js-string', 'js-prototypes'] }), fuzzing_imports);"
                 )
 
             case .createWasmTable(let op):
@@ -2027,6 +2040,7 @@ public class JavaScriptLifter: Lifter {
                 .wasmJSStringEquals(_),
                 .wasmJSStringCompare(_),
                 .wasmStringConstant(_),
+                .wasmJSPrototypesConfigureAll(_),
                 .wasmTruncatef32Toi32(_),
                 .wasmTruncatef64Toi32(_),
                 .wasmExtendi32Toi64(_),
@@ -2119,6 +2133,7 @@ public class JavaScriptLifter: Lifter {
                 .wasmUnreachable(_),
                 .wasmSelect(_),
                 .constSimd128(_),
+                .wasmSimdShuffle(_),
                 .wasmSimd128IntegerUnOp(_),
                 .wasmSimd128IntegerBinOp(_),
                 .wasmSimd128IntegerTernaryOp(_),
@@ -2141,6 +2156,7 @@ public class JavaScriptLifter: Lifter {
                 .wasmDefineStructType(_),
                 .wasmDefineForwardOrSelfReference(_),
                 .wasmResolveForwardReference(_),
+                .wasmArrayNew(_),
                 .wasmArrayNewFixed(_),
                 .wasmArrayNewDefault(_),
                 .wasmArrayNewData(_),
@@ -2148,6 +2164,8 @@ public class JavaScriptLifter: Lifter {
                 .wasmArrayLen(_),
                 .wasmArrayGet(_),
                 .wasmArraySet(_),
+                .wasmArrayInitData(_),
+                .wasmArrayInitElem(_),
                 .wasmStructNew(_),
                 .wasmStructNewDefault(_),
                 .wasmStructNewDesc(_),
@@ -2189,6 +2207,11 @@ public class JavaScriptLifter: Lifter {
         }
 
         w.emitPendingExpressions()
+
+        if program.code.isBundle && (needToSupportProbing || !suffix.isEmpty) {
+            // Put the probing suffixCode and the profile suffix into a separate bundle script at the end.
+            w.emitBundleScriptStart()
+        }
 
         if needToSupportProbing {
             w.emitBlock(JavaScriptProbeLifting.suffixCode)
@@ -2564,7 +2587,7 @@ public class JavaScriptLifter: Lifter {
             return UnaryExpression.new("-Infinity")
         } else if value.isEqual(to: Double.infinity) {
             return Identifier.new("Infinity")
-        } else if value < 0.0 {
+        } else if value.sign == .minus {
             return NegativeNumberLiteral.new(String(value))
         } else {
             return NumberLiteral.new(String(value))
@@ -2915,6 +2938,10 @@ public class JavaScriptLifter: Lifter {
         mutating func emitRaw(_ line: String) {
             emitPendingExpressions()
             writer.emit(line)
+        }
+
+        mutating func emitBundleScriptStart() {
+            emitRaw("// JS_BUNDLE_SCRIPT")
         }
 
         /// Emit a (potentially multi-line) comment.

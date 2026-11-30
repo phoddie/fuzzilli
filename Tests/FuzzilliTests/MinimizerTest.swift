@@ -209,18 +209,31 @@ struct MinimizerTests {
             evaluator.keepReturnsInFunctions = true
 
             // Build input program to be minimized.
-            evaluator.nextInstructionIsImportant(in: b)
-            b.buildWorkerFunction(with: .parameters(n: 0)) { args in
+            // Do not mark BeginWorkerFunction itself as important (which would pin its operation
+            // identity in EvaluatorForMinimizationTests); instead keep it alive through a call so
+            // InstructionSimplifier and InliningReducer can attempt to transform or inline it.
+            let f = b.buildWorkerFunction(with: .parameters(n: 0)) { args in
+                b.loadString("unused")
                 evaluator.nextInstructionIsImportant(in: b)
                 let v = b.loadInt(42)
                 b.doReturn(v)
             }
+            evaluator.nextInstructionIsImportant(in: b)
+            b.callFunction(f)
 
             let originalProgram = b.finalize()
 
-            // Perform minimization and check that the two programs are equal.
+            let expectedF = b.buildWorkerFunction(with: .parameters(n: 0)) { args in
+                let v = b.loadInt(42)
+                b.doReturn(v)
+            }
+            b.callFunction(expectedF)
+            let expectedProgram = b.finalize()
+
+            // Perform minimization and check that BeginWorkerFunction is preserved (neither
+            // simplified to BeginPlainFunction nor inlined).
             let actualProgram = minimize(originalProgram, with: fuzzer)
-            #expect(originalProgram == actualProgram)
+            #expect(expectedProgram == actualProgram)
         }
     }
 
@@ -239,6 +252,7 @@ struct MinimizerTests {
             let baz = b.buildAsyncFunction(with: .parameters(n: 0), named: "baz") { args in }
             let bla = b.buildAsyncGeneratorFunction(with: .parameters(n: 0), named: "bla") { args in
             }
+            let qux = b.buildWorkerFunction(with: .parameters(n: 0), named: "qux") { args in }
             evaluator.nextInstructionIsImportant(in: b)
             b.callFunction(foo)
             evaluator.nextInstructionIsImportant(in: b)
@@ -247,19 +261,24 @@ struct MinimizerTests {
             b.callFunction(baz)
             evaluator.nextInstructionIsImportant(in: b)
             b.callFunction(bla)
+            evaluator.nextInstructionIsImportant(in: b)
+            b.callFunction(qux)
 
             let originalProgram = b.finalize()
 
             // Build expected output program.
-            // See test above for why the different function types also become plain functions.
+            // See test above for why the different function types (except worker functions)
+            // also become plain functions.
             let f1 = b.buildPlainFunction(with: .parameters(n: 0)) { args in }
             let f2 = b.buildPlainFunction(with: .parameters(n: 0)) { args in }
             let f3 = b.buildPlainFunction(with: .parameters(n: 0)) { args in }
             let f4 = b.buildPlainFunction(with: .parameters(n: 0)) { args in }
+            let f5 = b.buildWorkerFunction(with: .parameters(n: 0)) { args in }
             b.callFunction(f1)
             b.callFunction(f2)
             b.callFunction(f3)
             b.callFunction(f4)
+            b.callFunction(f5)
 
             let expectedProgram = b.finalize()
 
@@ -1994,6 +2013,62 @@ struct MinimizerTests {
         }
     }
 
+    @Test func testWorkerVariableDeduplication() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            // Build input program to be minimized.
+            var foo = b.createNamedVariable(forBuiltin: "foo")
+            evaluator.nextInstructionIsImportant(in: b)
+            b.callFunction(foo)
+
+            evaluator.nextInstructionIsImportant(in: b)
+            b.buildWorkerFunction(with: .parameters(n: 0)) { _ in
+                let workerFoo1 = b.createNamedVariable(forBuiltin: "foo")
+                evaluator.nextInstructionIsImportant(in: b)
+                let cond = b.callFunction(workerFoo1)
+                let workerFoo2 = b.createNamedVariable(forBuiltin: "foo")
+                evaluator.nextInstructionIsImportant(in: b)
+                b.callFunction(workerFoo2)
+                evaluator.nextInstructionIsImportant(in: b)
+                b.buildIf(cond) {
+                    let workerFoo3 = b.createNamedVariable(forBuiltin: "foo")
+                    evaluator.nextInstructionIsImportant(in: b)
+                    b.callFunction(workerFoo3)
+                }
+            }
+
+            let outerFoo2 = b.createNamedVariable(forBuiltin: "foo")
+            evaluator.nextInstructionIsImportant(in: b)
+            b.callFunction(outerFoo2)
+
+            let originalProgram = b.finalize()
+
+            // Build expected output program.
+            foo = b.createNamedVariable(forBuiltin: "foo")
+            b.callFunction(foo)
+
+            b.buildWorkerFunction(with: .parameters(n: 0)) { _ in
+                let workerFoo = b.createNamedVariable(forBuiltin: "foo")
+                let cond = b.callFunction(workerFoo)
+                b.callFunction(workerFoo)
+                b.buildIf(cond) {
+                    b.callFunction(workerFoo)
+                }
+            }
+
+            b.callFunction(foo)
+
+            let expectedProgram = b.finalize()
+
+            let actualProgram = minimize(
+                originalProgram, with: fuzzer, performPostprocessing: false)
+            #expect(expectedProgram == actualProgram)
+        }
+    }
+
     @Test func testBundleMinimizing() {
         let config = Configuration(logLevel: .error, generateBundle: true)
         let evaluator = EvaluatorForMinimizationTests()
@@ -2734,6 +2809,70 @@ struct MinimizerTests {
         }
     }
 
+    @Test func testWasmTryTableMinimization() throws {
+        try runWasmMinimization { evaluator, b in
+            b.buildWasmModule { wasmModule in
+                let tag = wasmModule.addTag(parameterTypes: [.wasmi32])
+                wasmModule.addWasmFunction(with: [.wasmi32] => [.wasmi32]) {
+                    function, label, args in
+                    let results = function.wasmBuildTryTable(
+                        with: [.wasmi32, .wasmi32] => [.wasmi32, .wasmi32],
+                        args: [args[0], function.consti32(10), tag, label],
+                        catches: [.NoRef]
+                    ) { _, blockArgs in
+                        evaluator.nextInstructionIsImportant(in: b)
+                        let sum = function.wasmi32BinOp(blockArgs[0], blockArgs[1], binOpKind: .Add)
+                        return [sum, blockArgs[1]]
+                    }
+                    evaluator.nextInstructionIsImportant(in: b)
+                    return [function.wasmi32BinOp(results[0], results[1], binOpKind: .Mul)]
+                }
+            }
+
+        } minified: { b in
+            b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [.wasmi32] => [.wasmi32]) {
+                    function, label, args in
+                    let const10 = function.consti32(10)
+                    let sum = function.wasmi32BinOp(args[0], const10, binOpKind: .Add)
+                    return [function.wasmi32BinOp(sum, const10, binOpKind: .Mul)]
+                }
+            }
+        }
+    }
+
+    @Test func testWasmTryDelegateMinimization() throws {
+        try runWasmMinimization { evaluator, b in
+            b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [.wasmi32] => [.wasmi32]) {
+                    function, label, args in
+                    let results = function.wasmBuildLegacyTryDelegateWithResult(
+                        with: [.wasmi32, .wasmi32] => [.wasmi32, .wasmi32],
+                        args: [args[0], function.consti32(10)],
+                        body: { _, blockArgs in
+                            evaluator.nextInstructionIsImportant(in: b)
+                            let sum = function.wasmi32BinOp(
+                                blockArgs[0], blockArgs[1], binOpKind: .Add)
+                            return [sum, blockArgs[1]]
+                        },
+                        delegate: label)
+                    evaluator.nextInstructionIsImportant(in: b)
+                    return [function.wasmi32BinOp(results[0], results[1], binOpKind: .Mul)]
+                }
+            }
+
+        } minified: { b in
+            b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [.wasmi32] => [.wasmi32]) {
+                    function, label, args in
+                    let const10 = function.consti32(10)
+                    let sum = function.wasmi32BinOp(args[0], const10, binOpKind: .Add)
+                    return [function.wasmi32BinOp(sum, const10, binOpKind: .Mul)]
+                }
+            }
+        }
+    }
+
     @Test func testWasmDataflowMinimization() throws {
         let evaluator = EvaluatorForMinimizationTests()
         let fuzzer = makeMockFuzzer(evaluator: evaluator)
@@ -3401,6 +3540,154 @@ struct MinimizerTests {
         }
     }
 
+    // With custom descriptors, where B <: A, DB <: DA and DX describes X:
+    //   A <- DA
+    //   ^     ^
+    //   B <- DB
+    // The test arguments (L1, L2) mean:
+    // If the struct types in L1 are used (=marked as important), the result should be L2.
+    @Test(
+        arguments: [
+            (["A"], ["A"]),
+            (["B"], ["A", "B"]),
+            (["DA"], ["A", "DA"]),
+            (["DB"], ["A", "DA", "B", "DB"]),
+            (["A", "B"], ["A", "B"]),
+            (["A", "DA"], ["A", "DA"]),
+            (["A", "DB"], ["A", "DA", "B", "DB"]),
+            (["B", "DA"], ["A", "DA", "B", "DB"]),  // DB is unused but has to be kept.
+            (["B", "DB"], ["A", "DA", "B", "DB"]),
+        ] as [([String], [String])])
+    func testWasmTypeGroupReducerCustomDescriptors(usedTypes: [String], keptTypes: [String]) {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            let fields = [WasmStructTypeDescription.Field(type: .wasmi32, mutability: true)]
+            let typeNames = ["A", "DA", "B", "DB"]
+            let types = b.wasmDefineTypeGroup {
+                let superStruct = b.wasmDefineStructType(fields: fields)
+                let superDescriptor = b.wasmDefineStructType(fields: fields, describes: superStruct)
+                let subStruct = b.wasmDefineStructType(fields: fields, superTypeDef: superStruct)
+                let subDescriptor = b.wasmDefineStructType(
+                    fields: fields, superTypeDef: superDescriptor, describes: subStruct)
+                return [superStruct, superDescriptor, subStruct, subDescriptor]
+            }
+            b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [] => []) { function, _, _ in
+                    for (name, type) in zip(typeNames, types) {
+                        if usedTypes.contains(name) {
+                            evaluator.nextInstructionIsImportant(in: b)
+                        }
+                        function.wasmRefNull(typeDef: type)
+                    }
+                    return []
+                }
+            }
+            let originalProgram = b.finalize()
+
+            // Remove the ref.nulls not marked as important, then the unused types.
+            evaluator.setOriginalProgram(originalProgram)
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: originalProgram.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            GenericInstructionReducer().reduce(with: helper)
+            WasmTypeGroupReducer().reduce(with: helper)
+
+            let typeDefinitions = originalProgram.code.filter { $0.op is WasmDefineStructType }
+            let remainingTypes = helper.code.compactMap { instr in
+                typeDefinitions.firstIndex { $0.op === instr.op }.map { typeNames[$0] }
+            }
+            #expect(remainingTypes == keptTypes)
+        }
+    }
+
+    @Test func testInstructionSimplifierDropsStructSupertypes() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            let fields = [WasmStructTypeDescription.Field(type: .wasmi32, mutability: true)]
+
+            // Build input program to be minimized.
+            b.wasmDefineTypeGroup {
+                let plainSuper = b.wasmDefineStructType(fields: fields)
+                let plainSub = b.wasmDefineStructType(fields: fields, superTypeDef: plainSuper)
+                let superStruct = b.wasmDefineStructType(fields: fields)
+                let superDescriptor = b.wasmDefineStructType(fields: fields, describes: superStruct)
+                let subStruct = b.wasmDefineStructType(fields: fields, superTypeDef: superStruct)
+                let subDescriptor = b.wasmDefineStructType(
+                    fields: fields, superTypeDef: superDescriptor, describes: subStruct)
+                return [
+                    plainSuper, plainSub, superStruct, superDescriptor, subStruct, subDescriptor,
+                ]
+            }
+            let originalProgram = b.finalize()
+
+            // Build expected output program: all supertypes are dropped.
+            b.wasmDefineTypeGroup {
+                let plainSuper = b.wasmDefineStructType(fields: fields)
+                let plainSub = b.wasmDefineStructType(fields: fields)
+                let superStruct = b.wasmDefineStructType(fields: fields)
+                let superDescriptor = b.wasmDefineStructType(fields: fields, describes: superStruct)
+                let subStruct = b.wasmDefineStructType(fields: fields)
+                let subDescriptor = b.wasmDefineStructType(fields: fields, describes: subStruct)
+                return [
+                    plainSuper, plainSub, superStruct, superDescriptor, subStruct, subDescriptor,
+                ]
+            }
+            let expectedProgram = b.finalize()
+
+            evaluator.setOriginalProgram(originalProgram)
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: originalProgram.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            InstructionSimplifier().reduce(with: helper)
+
+            #expect(expectedProgram == Program(code: helper.code))
+        }
+    }
+
+    // A struct type and its descriptor need matching supertypes, so the InstructionSimplifier must
+    // never drop only one of them. Otherwise, it produces an invalid type hierarchy if V8 doesn't
+    // validate the type group, e.g. because it isn't used by any Wasm module.
+    @Test(arguments: [false, true])
+    func testInstructionSimplifierKeepsCustomDescriptorSupertypesInSync(
+        descriptorIsImportant: Bool
+    ) {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            let fields = [WasmStructTypeDescription.Field(type: .wasmi32, mutability: true)]
+
+            b.wasmDefineTypeGroup {
+                let superStruct = b.wasmDefineStructType(fields: fields)
+                let superDescriptor = b.wasmDefineStructType(fields: fields, describes: superStruct)
+                // The evaluator rejects every reduction that modifies an important instruction.
+                // This simulates a reduction that (e.g. due to flakiness) loses the interesting
+                // coverage.
+                if !descriptorIsImportant { evaluator.nextInstructionIsImportant(in: b) }
+                let subStruct = b.wasmDefineStructType(fields: fields, superTypeDef: superStruct)
+                if descriptorIsImportant { evaluator.nextInstructionIsImportant(in: b) }
+                let subDescriptor = b.wasmDefineStructType(
+                    fields: fields, superTypeDef: superDescriptor, describes: subStruct)
+                return [superStruct, superDescriptor, subStruct, subDescriptor]
+            }
+            let originalProgram = b.finalize()
+
+            evaluator.setOriginalProgram(originalProgram)
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: originalProgram.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            InstructionSimplifier().reduce(with: helper)
+
+            // Dropping only one of the two supertypes would produce an invalid type hierarchy.
+            #expect(!helper.didReduce)
+            #expect(originalProgram == Program(code: helper.code))
+        }
+    }
+
     @Test func testWasmArrayNewFixedReduction() {
         let evaluator = EvaluatorForMinimizationTests()
         let fuzzer = makeMockFuzzer(evaluator: evaluator)
@@ -3485,6 +3772,7 @@ struct MinimizerTests {
             let b = fuzzer.makeBuilder()
 
             let cls = b.buildClassDefinition { cls in
+                cls.addPrivateInstanceMethod("foo", with: .parameters(n: 0)) { _ in }
                 cls.addInstanceMethod("m", with: .parameters(n: 0)) { args in
                     let this = args[0]
                     let v = b.loadInt(42)
@@ -3515,6 +3803,7 @@ struct MinimizerTests {
 
             let b2 = fuzzer.makeBuilder()
             let expectedCls = b2.buildClassDefinition { cls in
+                cls.addPrivateInstanceMethod("foo", with: .parameters(n: 0)) { _ in }
                 cls.addInstanceMethod("m", with: .parameters(n: 0)) { args in
                     let this = args[0]
                     let v = b2.loadInt(42)
@@ -4129,6 +4418,783 @@ struct MinimizerTests {
                 expectedProgram == actualProgram,
                 "Expected:\n\(FuzzILLifter().lift(expectedProgram))Actual:\n\(FuzzILLifter().lift(actualProgram))"
             )
+        }
+    }
+
+    @Test func testMinimizationPostProcessorExecutions() {
+        let fuzzer = makeMockFuzzer()
+
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            b.loadInt(42)
+            let noChangeHelper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: b.finalize().code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            #expect(!MinimizationPostProcessor().process(with: noChangeHelper))
+            #expect(noChangeHelper.totalReductions == 0)
+
+            b.loadInt(42)
+            b.buildPlainFunction(with: .parameters(n: 0)) { _ in }
+            b.createArray(with: [])
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: b.finalize().code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            #expect(MinimizationPostProcessor().process(with: helper))
+            // Expect one execution per candidate change (adding a return statement and populating
+            // the empty array), without an extra execution for inserting placeholder Nops.
+            #expect(helper.totalReductions == 2)
+        }
+    }
+
+    @Test func testDefUseClosedReducerSingleRootChain() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            var execs = 0
+            fuzzer.events.PreExecute.addListener { (_, purpose) in
+                if purpose == .minimization {
+                    execs += 1
+                }
+            }
+
+            // Single-root chain: `0` feeds `1` (where `1` is required). When `[1, 0]` fails,
+            // `reduceBatch` tests the root `[1]` first; once `[1]` fails, `0` is still used and
+            // must be dropped via `onCandidateDropped` without executing on the target.
+            let b = fuzzer.makeBuilder()
+            let v0 = b.loadInt(1)
+            evaluator.nextInstructionIsImportant(in: b)
+            b.unary(.Minus, v0)
+            let program = b.finalize()
+            evaluator.setOriginalProgram(program)
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: program.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            var ddmin = DefUseClosedReducer(helper: helper)
+
+            // `0` cannot be selected while its consumer `1` is still outside the batch.
+            let selected0Before1 = ddmin.trySelectCandidate(0...0)
+            let selected1 = ddmin.trySelectCandidate(1...1)
+            let selected0After1 = ddmin.trySelectCandidate(0...0)
+            #expect(!selected0Before1)
+            #expect(selected1)
+            #expect(selected0After1)
+
+            var succeeded = [[Int]]()
+            var failed = [Int]()
+            var dropped = [Int]()
+            execs = 0
+            ddmin.reduceBatch(
+                [1, 0],
+                rangeOf: { $0...$0 },
+                onBatchSuccess: { succeeded.append($0) },
+                onSingleFailure: { _, c in failed.append(c) },
+                onCandidateDropped: { _, c in dropped.append(c) })
+
+            #expect(execs == 2)
+            #expect(succeeded.isEmpty)
+            #expect(failed == [1])
+            #expect(dropped == [0])
+        }
+    }
+
+    @Test func testDefUseClosedReducerMultiRootSkipTest() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            var execs = 0
+            fuzzer.events.PreExecute.addListener { (_, purpose) in
+                if purpose == .minimization {
+                    execs += 1
+                }
+            }
+
+            // Multi-root split + `skipWholeBatchTest`: `0` is required and `1` is removable. When
+            // `[1, 0]` fails and the later half `[1]` succeeds, the earlier half `[0]` is already
+            // known to fail, so `onSingleFailure(0)` runs without a 3rd execution.
+            let b = fuzzer.makeBuilder()
+            evaluator.nextInstructionIsImportant(in: b)
+            b.loadInt(1)
+            b.loadInt(2)
+            let program = b.finalize()
+            evaluator.setOriginalProgram(program)
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: program.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            var ddmin = DefUseClosedReducer(helper: helper)
+
+            let selected1 = ddmin.trySelectCandidate(1...1)
+            let selected0 = ddmin.trySelectCandidate(0...0)
+            #expect(selected1)
+            #expect(selected0)
+
+            var succeeded = [[Int]]()
+            var failed = [Int]()
+            var dropped = [Int]()
+            execs = 0
+            ddmin.reduceBatch(
+                [1, 0],
+                rangeOf: { $0...$0 },
+                onBatchSuccess: { succeeded.append($0) },
+                onSingleFailure: { _, c in failed.append(c) },
+                onCandidateDropped: { _, c in dropped.append(c) })
+
+            #expect(execs == 2)
+            #expect(succeeded == [[1]])
+            #expect(failed == [0])
+            #expect(dropped.isEmpty)
+        }
+    }
+
+    @Test func testDefUseClosedReducerMultiInstructionRollback() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            let v0 = b.loadInt(1)  // 0
+            let v1 = b.loadInt(2)  // 1
+            b.unary(.Minus, v0)  // 2 (consumes v0)
+            let v2 = b.unary(.Minus, v1)  // 3 (external consumer of v1)
+            b.unary(.Minus, v2)  // 4 (external consumer of v2)
+            let program = b.finalize()
+            evaluator.setOriginalProgram(program)
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: program.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            var ddmin = DefUseClosedReducer(helper: helper)
+
+            // Rejecting `1...2` at index `1` (because `v1` is used at `3`) must roll back the
+            // `batchUseCount[v0]` increment from index `2`, so `0...0` remains unselectable.
+            let selected1To2 = ddmin.trySelectCandidate(1...2)
+            let selected0 = ddmin.trySelectCandidate(0...0)
+            #expect(!selected1To2)
+            #expect(!selected0)
+
+            // Rejecting `2...3` at its upper bound `3` (because `v2` is used at `4`) exercises the
+            // empty rollback range `(i + 1)..<(range.upperBound + 1)` without trapping.
+            let selected2To3 = ddmin.trySelectCandidate(2...3)
+            #expect(!selected2To3)
+        }
+    }
+
+    @Test func testDefUseClosedReducerGallopingAndReset() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            var execs = 0
+            fuzzer.events.PreExecute.addListener { (_, purpose) in
+                if purpose == .minimization {
+                    execs += 1
+                }
+            }
+
+            // Galloping chunk sizes and fallback to 1 on failure across 9 instructions (0...8):
+            // - Batch 1 (size 1): `[8]` succeeds (1 exec) -> gallops 1 -> 4.
+            // - Batch 2 (size 4): `[7, 6, 5, 4]` fails (1 exec), removes `[7]` (1 exec) and `[6]`
+            //   (1 exec), fails on required `[5]` (1 exec) -> resets chunk size to 1 and drops its
+            //   input `[4]` without execution.
+            // - Batch 3 (size 1): `[3]` succeeds (1 exec) -> gallops 1 -> 4.
+            // - Batch 4 (size 4): `[2, 1, 0]` succeeds (1 exec).
+            let b = fuzzer.makeBuilder()
+            for i in 0..<4 {
+                b.loadInt(Int64(i))
+            }
+            let v4 = b.loadInt(100)
+            evaluator.nextInstructionIsImportant(in: b)
+            b.unary(.Minus, v4)
+            for i in 6..<9 {
+                b.loadInt(Int64(i))
+            }
+            let program = b.finalize()
+            evaluator.setOriginalProgram(program)
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: program.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            var ddmin = DefUseClosedReducer(helper: helper)
+            var currentChunkSize = 1
+            var batches = [[Int]]()
+            var dropped = [Int]()
+
+            execs = 0
+            var cursor = helper.code.count - 1
+            while cursor >= 0 {
+                var batch = [Int]()
+                var idx = cursor
+                while idx >= 0 && batch.count < currentChunkSize {
+                    if ddmin.trySelectCandidate(idx...idx) {
+                        batch.append(idx)
+                    }
+                    idx -= 1
+                }
+                guard let lastIdx = batch.last else { break }
+                batches.append(batch)
+                ddmin.reduceBatch(
+                    batch,
+                    rangeOf: { $0...$0 },
+                    onBatchSuccess: { nopped in
+                        let nextSize = nopped.count == 1 ? 4 : nopped.count * 2
+                        currentChunkSize = min(DefUseClosedReducer.maxChunkSize, nextSize)
+                    },
+                    onSingleFailure: { _, _ in
+                        currentChunkSize = 1
+                    },
+                    onCandidateDropped: { _, c in
+                        dropped.append(c)
+                    })
+                cursor = lastIdx - 1
+            }
+
+            #expect(batches == [[8], [7, 6, 5, 4], [3], [2, 1, 0]])
+            #expect(dropped == [4])
+            #expect(execs == 7)
+            helper.removeNops()
+            #expect(helper.code.count == 2)
+        }
+    }
+
+    @Test func testGenericInstructionBatchReduction() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            var execs = 0
+            fuzzer.events.PreExecute.addListener { (_, purpose) in
+                if purpose == .minimization {
+                    execs += 1
+                }
+            }
+
+            let b = fuzzer.makeBuilder()
+            // 1. Build a linear chain of 31 dead instructions
+            var prev = b.loadInt(0)
+            for i in 1...15 {
+                let c = b.loadInt(Int64(i))
+                prev = b.binary(prev, c, with: .Add)
+            }
+            // 2. Build a required dependency chain in the middle
+            evaluator.nextInstructionIsImportant(in: b)
+            let reqA = b.loadInt(100)
+            let deadBetween = b.loadString("unused")
+            _ = b.unary(.LogicalNot, deadBetween)
+            evaluator.nextInstructionIsImportant(in: b)
+            b.binary(reqA, reqA, with: .Mul)
+            // 3. Build another 15 dead instructions after the required ones
+            var tail = b.loadInt(200)
+            for i in 1...7 {
+                let step = b.loadInt(Int64(i))
+                tail = b.binary(tail, step, with: .Sub)
+            }
+
+            let program = b.finalize()
+            evaluator.setOriginalProgram(program)
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: program.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            let reducer = GenericInstructionReducer()
+            execs = 0
+            reducer.reduce(with: helper)
+            helper.removeNops()
+
+            // Only the 2 required instructions should remain.
+            #expect(helper.code.count == 2)
+            // 50 instructions reduced to 2 in 9 executions via galloping ddmin.
+            #expect(execs == 9)
+        }
+    }
+
+    @Test func testBlockReducerBatchReduction() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            var blockReducerExecs = 0
+            var countingBlockReducer = false
+            fuzzer.events.PreExecute.addListener { (_, purpose) in
+                if countingBlockReducer && purpose == .minimization {
+                    blockReducerExecs += 1
+                }
+            }
+
+            let b = fuzzer.makeBuilder()
+            let cond = b.loadBool(true)
+
+            // 8 unused functions before the required functions (GenericInstructionReducer will
+            // nop their bodies first, testing that nops do not suppress batch block removal).
+            for i in 0..<8 {
+                b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                    let s = b.loadString("unused_\(i)")
+                    b.doReturn(s)
+                }
+            }
+
+            // Required outer function #1: contains a kept 0-use simple instruction (`loadInt(42)`),
+            // so `isKeptZeroUseSimple` skips batch-removing the outer function and the scan walks
+            // directly into its body to batch-remove the 4 inner `if` blocks.
+            evaluator.nextInstructionIsImportant(in: b)
+            b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                for _ in 0..<2 {
+                    b.buildIf(cond) {
+                    }
+                }
+                evaluator.nextInstructionIsImportant(in: b)
+                b.loadInt(42)
+                for _ in 0..<2 {
+                    b.buildIf(cond) {
+                    }
+                }
+            }
+
+            // Required outer function #2: contains no kept 0-use simple instructions, so the outer
+            // function is selected into a batch, fails to be removed, and exercises
+            // `onSingleFailure` recursion to batch-remove its 4 inner `if` blocks.
+            evaluator.nextInstructionIsImportant(in: b)
+            b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                for _ in 0..<4 {
+                    b.buildIf(cond) {
+                    }
+                }
+            }
+
+            // 8 more unused functions after the required functions.
+            for i in 8..<16 {
+                b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                    let s = b.loadString("unused_\(i)")
+                    b.doReturn(s)
+                }
+            }
+
+            let originalProgram = b.finalize()
+            evaluator.setOriginalProgram(originalProgram)
+
+            b.loadBool(true)
+            b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                b.loadInt(42)
+            }
+            b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+            }
+            let expectedProgram = b.finalize()
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: originalProgram.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            GenericInstructionReducer().reduce(with: helper)
+
+            countingBlockReducer = true
+            BlockReducer().reduce(with: helper)
+            countingBlockReducer = false
+            helper.removeNops()
+
+            let actualProgram = Program(with: helper.code)
+            #expect(expectedProgram == actualProgram)
+            // 16 unused outer functions + 8 inner `if` blocks + 2 required functions reduced in
+            // 13 BlockReducer executions (vs. 28 without batch reduction).
+            #expect(blockReducerExecs == 13)
+        }
+    }
+
+    @Test func testBlockReducerRecursesIntoDroppedOuterBlockGroup() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            let cond = b.loadBool(true)
+
+            // `earlyFn` is only used inside `f`'s removable `innerIf`. When the outer `if`, `f`,
+            // and `earlyFn` are batched together and the outer `if` fails to be removed, `f` is
+            // dropped from `leftCandidates`; `onCandidateDropped` must immediately recurse into
+            // `f`'s body so `innerIf` and `innerFn` are removed and `earlyFn` is unlocked and
+            // removed in the same `leftCandidates` pass.
+            let earlyFn = b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+            }
+            let f = b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                let innerFn = b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+                }
+                b.buildIf(cond) {
+                    let earlyRes = b.callFunction(earlyFn)
+                    b.buildIf(earlyRes) {
+                    }
+                    let innerRes = b.callFunction(innerFn)
+                    b.buildIf(innerRes) {
+                    }
+                }
+            }
+
+            evaluator.nextInstructionIsImportant(in: b)
+            b.buildIf(cond) {
+                evaluator.nextInstructionIsImportant(in: b)
+                let res = b.callFunction(f)
+                evaluator.nextInstructionIsImportant(in: b)
+                b.buildIf(res) {
+                }
+            }
+
+            let originalProgram = b.finalize()
+            evaluator.setOriginalProgram(originalProgram)
+
+            let expectedCond = b.loadBool(true)
+            let expectedF = b.buildPlainFunction(with: .parameters(n: 0)) { _ in
+            }
+            b.buildIf(expectedCond) {
+                let res = b.callFunction(expectedF)
+                b.buildIf(res) {
+                }
+            }
+            let expectedProgram = b.finalize()
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: originalProgram.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            BlockReducer().reduce(with: helper)
+            helper.removeNops()
+
+            let actualProgram = Program(with: helper.code)
+            #expect(expectedProgram == actualProgram)
+        }
+    }
+
+    @Test func testWasmFunctionAndTypeGroupBatchReduction() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            var blockReducerExecs = 0
+            var countingBlockReducer = false
+            fuzzer.events.PreExecute.addListener { (_, purpose) in
+                if countingBlockReducer && purpose == .minimization {
+                    blockReducerExecs += 1
+                }
+            }
+
+            let b = fuzzer.makeBuilder()
+
+            // 1. Build 8 unused Wasm type groups (including forward references).
+            for i in 0..<8 {
+                b.wasmDefineTypeGroup {
+                    if i % 2 == 0 {
+                        let fwd = b.wasmDefineForwardOrSelfReference()
+                        let arr = b.wasmDefineArrayType(
+                            elementType: .anyIndexRef, mutability: true, indexType: fwd)
+                        let str = b.wasmDefineStructType(
+                            fields: [.init(type: .wasmi32, mutability: true)])
+                        b.wasmResolveForwardReference(fwd, to: str)
+                        return [str, arr]
+                    } else {
+                        return [b.wasmDefineArrayType(elementType: .wasmi32, mutability: true)]
+                    }
+                }
+            }
+
+            // 2. Build an entire unused Wasm module with multiple functions.
+            b.buildWasmModule { wasmModule in
+                for i in 0..<4 {
+                    wasmModule.addWasmFunction(with: [] => [.wasmi32]) { function, _, _ in
+                        return [function.consti32(Int32(i))]
+                    }
+                }
+            }
+
+            // 3. Build a required Wasm module with 24 unused functions (including a call chain)
+            // and 1 required function in the middle.
+            let module = b.buildWasmModule { wasmModule in
+                var prevFunc: Variable? = nil
+                for i in 0..<12 {
+                    let callee = prevFunc
+                    prevFunc = wasmModule.addWasmFunction(with: [] => [.wasmi32]) {
+                        function, _, _ in
+                        let c = function.consti32(Int32(i + 1))
+                        if let callee {
+                            let callRes = function.wasmCallDirect(
+                                function: callee, functionArgs: [])[0]
+                            return [function.wasmi32BinOp(c, callRes, binOpKind: .Add)]
+                        }
+                        return [c]
+                    }
+                }
+
+                wasmModule.addWasmFunction(with: [] => [.wasmi32]) { function, _, _ in
+                    evaluator.nextInstructionIsImportant(in: b)
+                    let importantVal = function.consti32(1337)
+                    return [importantVal]
+                }
+
+                for i in 0..<12 {
+                    wasmModule.addWasmFunction(with: [] => [.wasmi64]) { function, _, _ in
+                        let a = function.consti64(Int64(i))
+                        let bVal = function.consti64(100)
+                        return [function.wasmi64BinOp(a, bVal, binOpKind: .Add)]
+                    }
+                }
+            }
+
+            evaluator.nextInstructionIsImportant(in: b)
+            let exports = module.loadExports()
+            evaluator.nextInstructionIsImportant(in: b)
+            // The mock evaluator only tracks the instructions marked as important, so it doesn't
+            // matter that export 0 refers to a function that gets removed.
+            b.callMethod(module.getExportedMethod(at: 0), on: exports)
+
+            let originalProgram = b.finalize()
+            evaluator.setOriginalProgram(originalProgram)
+
+            // Build expected program after GenericInstructionReducer + BlockReducer.
+            let expectedModule = b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [] => [.wasmi32]) { function, _, _ in
+                    return [function.consti32(1337)]
+                }
+            }
+            let expectedExports = expectedModule.loadExports()
+            b.callMethod(expectedModule.getExportedMethod(at: 0), on: expectedExports)
+            let expectedProgram = b.finalize()
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: originalProgram.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            GenericInstructionReducer().reduce(with: helper)
+
+            countingBlockReducer = true
+            BlockReducer().reduce(with: helper)
+            countingBlockReducer = false
+            helper.removeNops()
+
+            let actualProgram = Program(with: helper.code)
+            #expect(expectedProgram == actualProgram)
+            // 39 Wasm block groups (8 type groups, 1 unused module with 4 functions, and 1
+            // required module with 25 functions) reduced to 1 module + 1 function in 9
+            // BlockReducer executions via ddmin.
+            #expect(blockReducerExecs == 9)
+        }
+    }
+
+    @Test func testWasmInnerBlockBatchReductionAndUnwrapping() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            var blockReducerExecs = 0
+            var countingBlockReducer = false
+            fuzzer.events.PreExecute.addListener { (_, purpose) in
+                if countingBlockReducer && purpose == .minimization {
+                    blockReducerExecs += 1
+                }
+            }
+
+            let b = fuzzer.makeBuilder()
+            let module = b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [.wasmi32] => [.wasmi32]) {
+                    function, _, args in
+                    // 8 unused Wasm blocks before the required block (including blocks with
+                    // results and nested blocks).
+                    for i in 0..<8 {
+                        _ = function.wasmBuildBlockWithResults(
+                            with: [] => [.wasmi32], args: []
+                        ) { _, _ in
+                            _ = function.wasmBuildLoop(with: [] => [], args: []) { _, _ in
+                                return []
+                            }
+                            return [function.consti32(Int32(i))]
+                        }
+                    }
+
+                    // A block whose result is returned (so whole-block batch removal skips it via
+                    // def-use checks) and whose body computation is required, exercising the
+                    // unwrap/shortcut path in reduceGenericWasmBlockGroup.
+                    let results = function.wasmBuildBlockWithResults(
+                        with: [.wasmi32] => [.wasmi32], args: [args[0]]
+                    ) { _, blockArgs in
+                        evaluator.nextInstructionIsImportant(in: b)
+                        let c = function.consti32(42)
+                        evaluator.nextInstructionIsImportant(in: b)
+                        return [function.wasmi32BinOp(blockArgs[0], c, binOpKind: .Add)]
+                    }
+
+                    // 8 more unused Wasm blocks/loops/ifs after the required block.
+                    for i in 0..<8 {
+                        function.wasmBuildIfElse(
+                            args[0], signature: [] => []
+                        ) { _, _ in
+                            _ = function.wasmBuildBlockWithResults(
+                                with: [] => [.wasmi32], args: []
+                            ) { _, _ in
+                                return [function.consti32(Int32(i + 100))]
+                            }
+                        } elseBody: { _, _ in
+                        }
+                    }
+
+                    return results
+                }
+            }
+
+            evaluator.nextInstructionIsImportant(in: b)
+            let exports = module.loadExports()
+            evaluator.nextInstructionIsImportant(in: b)
+            b.callMethod(module.getExportedMethod(at: 0), on: exports)
+
+            let originalProgram = b.finalize()
+            evaluator.setOriginalProgram(originalProgram)
+
+            let expectedModule = b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [.wasmi32] => [.wasmi32]) {
+                    function, _, args in
+                    let c = function.consti32(42)
+                    return [function.wasmi32BinOp(args[0], c, binOpKind: .Add)]
+                }
+            }
+            let expectedExports = expectedModule.loadExports()
+            b.callMethod(expectedModule.getExportedMethod(at: 0), on: expectedExports)
+            let expectedProgram = b.finalize()
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: originalProgram.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            GenericInstructionReducer().reduce(with: helper)
+
+            countingBlockReducer = true
+            BlockReducer().reduce(with: helper)
+            countingBlockReducer = false
+
+            // All 16 unused outer Wasm blocks, 16 nested blocks, and all 32 of their ad-hoc
+            // signatures were batch-removed by BlockReducer, and the 1 required block was
+            // unwrapped (leaving only its 1 ad-hoc signature for GenericInstructionReducer).
+            #expect(helper.code.filter { $0.op is WasmDefineAdHocSignatureType }.count == 1)
+            #expect(blockReducerExecs == 5)
+
+            GenericInstructionReducer().reduce(with: helper)
+            helper.removeNops()
+
+            let actualProgram = Program(with: helper.code)
+            #expect(expectedProgram == actualProgram)
+        }
+    }
+
+    @Test func testWasmBlockSignatureFoldingAndVoidShortcutGuard() {
+        let evaluator = EvaluatorForMinimizationTests()
+        let fuzzer = makeMockFuzzer(evaluator: evaluator)
+
+        fuzzer.sync {
+            var blockReducerExecs = 0
+            var countingBlockReducer = false
+            fuzzer.events.PreExecute.addListener { (_, purpose) in
+                if countingBlockReducer && purpose == .minimization {
+                    blockReducerExecs += 1
+                }
+            }
+
+            let b = fuzzer.makeBuilder()
+            let module = b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [] => []) { function, _, _ in
+                    // 1. Unused block separated from its ad-hoc signature by a dead instruction
+                    //    (nopped by GenericInstructionReducer): `candidateRange` must skip the
+                    //    intermediate Nop and fold `sigWithNopGap`.
+                    let sigWithNopGap = b.wasmDefineAdHocSignatureType(
+                        signature: [] => [.wasmi32])
+                    _ = function.consti32(999)
+                    _ = function.wasmBuildBlockWithResults(with: sigWithNopGap, args: []) { _, _ in
+                        return [function.consti32(1)]
+                    }
+
+                    // 2. Signature shared between an unused block and a required `[] => []` block:
+                    //    `candidateRange` must NOT fold `sharedSig` into the unused block, and
+                    //    `reduceGenericWasmBlockGroup` must early-return on the surviving `[] => []`
+                    //    block instead of running a duplicate shortcut rewrite.
+                    let sharedSig = b.wasmDefineAdHocSignatureType(signature: [] => [])
+                    _ = function.wasmBuildBlockWithResults(with: sharedSig, args: []) { _, _ in
+                        return []
+                    }
+                    evaluator.nextInstructionIsImportant(in: b)
+                    _ = function.wasmBuildBlockWithResults(with: sharedSig, args: []) { _, _ in
+                        return []
+                    }
+                    return []
+                }
+            }
+
+            evaluator.nextInstructionIsImportant(in: b)
+            _ = module.loadExports()
+
+            let originalProgram = b.finalize()
+            evaluator.setOriginalProgram(originalProgram)
+
+            let expectedModule = b.buildWasmModule { wasmModule in
+                wasmModule.addWasmFunction(with: [] => []) { function, _, _ in
+                    let sharedSig = b.wasmDefineAdHocSignatureType(signature: [] => [])
+                    _ = function.wasmBuildBlockWithResults(with: sharedSig, args: []) { _, _ in
+                        return []
+                    }
+                    return []
+                }
+            }
+            _ = expectedModule.loadExports()
+            let expectedProgram = b.finalize()
+
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: originalProgram.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            GenericInstructionReducer().reduce(with: helper)
+
+            countingBlockReducer = true
+            BlockReducer().reduce(with: helper)
+            countingBlockReducer = false
+            helper.removeNops()
+
+            let actualProgram = Program(with: helper.code)
+            #expect(expectedProgram == actualProgram)
+            // 4 batch executions + 2 per-block executions (1 on the function, 1 on the surviving
+            // `[] => []` block; the shortcut guard saves a 7th duplicate rewrite execution).
+            #expect(blockReducerExecs == 6)
+        }
+    }
+
+    @Test func testWasmTypeGroupReducerPreservesConfigureAllArrayTypes() {
+        let config = Configuration(logLevel: .error, enableCustomDescriptors: true)
+        let fuzzer = makeMockFuzzer(config: config, evaluator: AlwaysAcceptingEvaluator())
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+
+            let protosType = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmExternRef(), mutability: true, isFinal: true)
+                ]
+            }[0]
+            let funcsType = b.wasmDefineTypeGroup {
+                [
+                    b.wasmDefineArrayType(
+                        elementType: .wasmFuncRef(), mutability: true, isFinal: true)
+                ]
+            }[0]
+            let dataType = b.wasmDefineTypeGroup {
+                [b.wasmDefineArrayType(elementType: .wasmPackedI8, mutability: true, isFinal: true)]
+            }[0]
+            b.buildWasmModule { module in
+                module.addWasmFunction(with: [] => []) { fn, _, _ in
+                    let p = fn.wasmArrayNewFixed(arrayType: protosType, elements: [])
+                    let f = fn.wasmArrayNewFixed(arrayType: funcsType, elements: [])
+                    let d = fn.wasmArrayNewFixed(
+                        arrayType: dataType, elements: [fn.consti32(0)])
+                    let c = fn.wasmRefNull(type: .wasmExternRef())
+                    fn.wasmJSPrototypesConfigureAll(
+                        prototypes: p, functions: f, data: d, constructors: c)
+                    return []
+                }
+            }
+            let program = b.finalize()
+            let helper = MinimizationHelper(
+                for: ProgramAspects(outcome: .succeeded), forCode: program.code, of: fuzzer,
+                runningOnFuzzerQueue: true)
+            WasmTypeGroupReducer().reduce(with: helper)
+            helper.removeNops()
+
+            #expect(Program(with: helper.code) == program)
         }
     }
 }

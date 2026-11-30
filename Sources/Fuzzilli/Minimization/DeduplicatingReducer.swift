@@ -31,6 +31,9 @@ struct DeduplicatingReducer: Reducer {
         var deduplicatedVariables = VariableMap<Variable>()
         var visibleBuiltins = Stack<[String]>([[]])
         var variableForName = [String: Variable]()
+        var outerScopes = Stack<
+            (visibleBuiltins: Stack<[String]>, variableForName: [String: Variable])
+        >()
         for instr in helper.code {
             // Instruction replacement.
             let oldInouts = Array(instr.inouts)
@@ -45,8 +48,20 @@ struct DeduplicatingReducer: Reducer {
                 for builtin in visibleBuiltins.pop() {
                     variableForName.removeValue(forKey: builtin)
                 }
+                if instr.op is EndWorkerFunction || instr.op is EndRealmCodeString {
+                    assert(visibleBuiltins.isEmpty && variableForName.isEmpty)
+                    (visibleBuiltins, variableForName) = outerScopes.pop()
+                }
             }
             if instr.isBlockStart {
+                // Worker functions and realm code strings don't share the lexical scope of the
+                // enclosing script: worker functions are serialized and executed in a separate
+                // Worker thread, and realm code strings are evaluated in another realm.
+                if instr.op is BeginWorkerFunction || instr.op is BeginRealmCodeString {
+                    outerScopes.push((visibleBuiltins, variableForName))
+                    visibleBuiltins = Stack()
+                    variableForName = [:]
+                }
                 visibleBuiltins.push([])
             }
 

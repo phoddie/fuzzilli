@@ -1511,7 +1511,7 @@ public let CodeGenerators: [CodeGenerator] = [
         // Try to find a private field that hasn't already been added to this literal.
         let propertyName = b.generateString(
             b.randomCustomIdentifierName,
-            notIn: b.currentClassDefinition.privateFields)
+            notIn: b.currentClassDefinition.allPrivateFields)
 
         var value = probability(0.5) ? b.randomJsVariable() : nil
         b.currentClassDefinition.addPrivateInstanceProperty(
@@ -1529,7 +1529,7 @@ public let CodeGenerators: [CodeGenerator] = [
                 // Try to find a private method that hasn't already been added to this class.
                 let methodName = b.generateString(
                     b.randomCustomPrivateMethodName,
-                    notIn: b.currentClassDefinition.privateFields)
+                    notIn: b.currentClassDefinition.allPrivateFields)
                 let parameters = b.randomParameters()
                 let (isAsync, isGenerator) = randomAsyncAndGeneratorFlags()
                 b.emit(
@@ -1555,7 +1555,7 @@ public let CodeGenerators: [CodeGenerator] = [
         // Try to find a private field that hasn't already been added to this literal.
         let propertyName = b.generateString(
             b.randomCustomIdentifierName,
-            notIn: b.currentClassDefinition.privateFields)
+            notIn: b.currentClassDefinition.allPrivateFields)
         var value = probability(0.5) ? b.randomJsVariable() : nil
         b.currentClassDefinition.addPrivateStaticProperty(
             propertyName, value: value)
@@ -1572,7 +1572,7 @@ public let CodeGenerators: [CodeGenerator] = [
                 // Try to find a private method that hasn't already been added to this class.
                 let methodName = b.generateString(
                     b.randomCustomPrivateMethodName,
-                    notIn: b.currentClassDefinition.privateFields)
+                    notIn: b.currentClassDefinition.allPrivateFields)
                 let parameters = b.randomParameters()
                 let (isAsync, isGenerator) = randomAsyncAndGeneratorFlags()
                 b.emit(
@@ -1707,18 +1707,12 @@ public let CodeGenerators: [CodeGenerator] = [
             { b in
                 // We could consider having a standalone DirectiveGenerator, but probably most of the time it won't do anything meaningful.
                 // We could also consider keeping a list of known directives in the JavaScriptEnvironment, but currently we only use 'use strict'.
-                let (randomParameters, defaultValues) = b.randomParameters()
-                    .withRandomDefaultParameters(
-                        probability: 0.1,
-                        randomVariable: { b.randomJsVariable() })
+                // Functions with a 'use strict' directive must have a simple parameter list (no rest, default, or destructuring parameters).
+                let randomParameters = b.randomParameters(withRestParameterProbability: 0)
                 b.setParameterTypesForNextSubroutine(
                     randomParameters.parameterTypes)
                 let instr = b.emit(
-                    BeginPlainFunction(parameters: randomParameters.parameters, functionName: nil),
-                    withInputs: defaultValues)
-                if randomParameters.parameters.hasRestParameter && probability(0.2) {
-                    b.getProperty("length", of: instr.innerOutputs.last!)
-                }
+                    BeginPlainFunction(parameters: randomParameters.parameters, functionName: nil))
                 b.runtimeData.push("strictFunction", instr.output)
                 b.directive("use strict")
             },
@@ -2252,6 +2246,43 @@ public let CodeGenerators: [CodeGenerator] = [
             ? [keyedIterables]
             : [keyedIterables, b.createOptionsBag(.jsIteratorZipSettings)]
         b.callMethod("zipKeyed", on: iteratorConstructor, withArgs: arguments)
+    },
+
+    CodeGenerator("IteratorChunkingGenerator", inputs: .one) { b, val in
+        // Pick (size, count) to cover V8's fast path (size == 1), double-capacity buffer
+        // shift/reallocation (size <= 10, count <= 40), circular buffer wrap-around
+        // (size == 1025, count == 1030), and undersized/clamped sizes (count < size).
+        let size: Int64 = chooseUniform(from: [1, Int64.random(in: 2...10), 1025, 0xffff_ffff])
+        let count =
+            size == 1025
+            ? chooseUniform(from: [0, 42, 1030])
+            : Int.random(in: 0...40)
+
+        let genFn = b.buildGeneratorFunction(with: .parameters(n: 0)) { _ in
+            let yieldSmi = Bool.random()
+            b.buildRepeatLoop(n: count) { i in
+                b.yield(yieldSmi ? i : val)
+            }
+        }
+        let iteratorConstructor = b.createNamedVariable(forBuiltin: "Iterator")
+        let iter = b.callMethod("from", on: iteratorConstructor, withArgs: [b.callFunction(genFn)])
+
+        let sizeVar = b.loadInt(size)
+        let helper =
+            Bool.random()
+            ? b.callMethod("chunks", on: iter, withArgs: [sizeVar])
+            : b.callMethod(
+                "windows", on: iter,
+                withArgs: Bool.random()
+                    ? [sizeVar]
+                    : [sizeVar, b.loadEnum(ObjectGroup.jsIteratorWindowsUndersizedEnum)])
+
+        if probability(0.8) {
+            b.callMethod("toArray", on: helper)
+        } else {
+            b.callMethod("next", on: helper)
+            b.callMethod("return", on: helper)
+        }
     },
 
     CodeGenerator(

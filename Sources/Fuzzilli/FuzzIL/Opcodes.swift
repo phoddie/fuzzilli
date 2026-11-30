@@ -414,4 +414,11 @@ enum Opcode {
     case wasmTableFill(WasmTableFill)
     case wasmArrayNewData(WasmArrayNewData)
     case wasmArrayNewElem(WasmArrayNewElem)
+    case wasmArrayInitData(WasmArrayInitData)
+    case wasmArrayInitElem(WasmArrayInitElem)
+    case wasmArrayNew(WasmArrayNew)
+    case wasmSimdShuffle(WasmSimdShuffle)
+    case beginRealmCodeString(BeginRealmCodeString)
+    case endRealmCodeString(EndRealmCodeString)
+    case wasmJSPrototypesConfigureAll(WasmJSPrototypesConfigureAll)
 }
