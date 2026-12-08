@@ -511,6 +511,9 @@ extension Instruction: ProtobufConvertible {
             case .i31ref:
                 return Fuzzilli_Protobuf_WasmGlobal.OneOf_WasmGlobal.nullref(
                     Fuzzilli_Protobuf_WasmReferenceTypeKind.i31Ref)
+            case .anyref:
+                return Fuzzilli_Protobuf_WasmGlobal.OneOf_WasmGlobal.nullref(
+                    Fuzzilli_Protobuf_WasmReferenceTypeKind.anyref)
             case .imported(let ilType):
                 return Fuzzilli_Protobuf_WasmGlobal.OneOf_WasmGlobal.imported(
                     ILTypeToWasmTypeEnum(ilType))
@@ -2163,6 +2166,8 @@ extension Instruction: ProtobufConvertible {
                     return .exnref
                 case .i31Ref:
                     return .i31ref
+                case .anyref:
+                    return .anyref
                 case .index:
                     return .indexRef
                 case .indexExact:
@@ -2744,7 +2749,8 @@ extension Instruction: ProtobufConvertible {
             op = Nop()
         case .createWasmGlobal(let p):
             op = CreateWasmGlobal(
-                value: convertWasmGlobal(p.wasmGlobal), isMutable: p.wasmGlobal.isMutable)
+                value: convertWasmGlobal(p.wasmGlobal), isMutable: p.wasmGlobal.isMutable,
+                hasInitialValue: inouts.count == 2)
         case .createWasmMemory(let p):
             let maxPages = p.wasmMemory.hasMaxPages ? Int(p.wasmMemory.maxPages) : nil
             op = CreateWasmMemory(

@@ -22,6 +22,9 @@ struct WasmConstants {
     static let specMaxWasmMem32Pages: Int = 65536  // 4GB
     static let specMaxWasmMem64Pages: Int = 262144  // 16GB
 
+    static let minI31: Int64 = -(1 << 30)  // -1_073_741_824
+    static let maxI31: Int64 = (1 << 30) - 1  // 1_073_741_823
+
     static func specMaxWasmMemPages(isMemory64: Bool) -> Int {
         return isMemory64 ? specMaxWasmMem64Pages : specMaxWasmMem32Pages
     }
@@ -882,6 +885,7 @@ public enum WasmGlobal {
     case externref
     case exnref
     case i31ref
+    case anyref
     // function reference
     case refFunc(Int)
 
@@ -908,6 +912,8 @@ public enum WasmGlobal {
             return .wasmExnRef()
         case .i31ref:
             return .wasmI31Ref()
+        case .anyref:
+            return .wasmAnyRef()
         case .indexRef:
             // The specific type definition is available as an input to the defining instruction.
             // Here we just return the generic representation so that we know it's a reference type.
@@ -938,6 +944,8 @@ public enum WasmGlobal {
             return "exnref"
         case .i31ref:
             return "i31ref"
+        case .anyref:
+            return "anyref"
         default:
             fatalError("Unimplemented / unhandled")
         }
@@ -970,6 +978,7 @@ public enum WasmGlobal {
             return ""
         case .exnref,
             .i31ref,
+            .anyref,
             .indexRef,
             .indexExactRef:
             return "null"
@@ -2419,7 +2428,8 @@ final class WasmSimdSplat: WasmOperation {
 
     init(_ kind: Kind) {
         self.kind = kind
-        super.init(numInputs: 1, numOutputs: 1, attributes: [], requiredContext: [.wasmFunction])
+        super.init(
+            numInputs: 1, numOutputs: 1, attributes: [.isMutable], requiredContext: [.wasmFunction])
     }
 }
 

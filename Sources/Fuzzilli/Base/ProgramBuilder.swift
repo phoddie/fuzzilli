@@ -346,6 +346,27 @@ public class ProgramBuilder {
         }
     }
 
+    /// Returns a random signed 31-bit integer in [-2^30, 2^30 - 1], valid for Wasm i31ref.
+    public func randomI31() -> Int64 {
+        let interestingI31s = fuzzer.environment.interestingIntegers.filter {
+            $0 >= WasmConstants.minI31 && $0 <= WasmConstants.maxI31
+        }
+        if !interestingI31s.isEmpty && probability(0.5) {
+            return chooseUniform(from: interestingI31s)
+        } else {
+            return withEqualProbability(
+                {
+                    Int64.random(in: -0x10...0x10)
+                },
+                {
+                    Int64.random(in: -0x10000...0x10000)
+                },
+                {
+                    Int64.random(in: WasmConstants.minI31...WasmConstants.maxI31)
+                })
+        }
+    }
+
     /// Returns a random integer value suitable as size of for example an array.
     /// The returned value is guaranteed to be positive.
     public func randomSize(upTo maximum: Int64 = 0x1_0000_0000) -> Int64 {
@@ -4895,10 +4916,14 @@ public class ProgramBuilder {
         emit(Print(), withInputs: [value])
     }
 
+    /// Creates a `WebAssembly.Global`, optionally initialized with a JS value.
     @discardableResult
-    public func createWasmGlobal(value: WasmGlobal, isMutable: Bool) -> Variable {
-        let variable = emit(CreateWasmGlobal(value: value, isMutable: isMutable)).output
-        return variable
+    public func createWasmGlobal(
+        value: WasmGlobal, isMutable: Bool, initialValue: Variable? = nil
+    ) -> Variable {
+        let op = CreateWasmGlobal(
+            value: value, isMutable: isMutable, hasInitialValue: initialValue != nil)
+        return emit(op, withInputs: initialValue.map { [$0] } ?? []).output
     }
 
     @discardableResult
@@ -7156,7 +7181,9 @@ public class ProgramBuilder {
                 { .wasmf64(self.randomFloat()) },
                 { .wasmi32(Int32(truncatingIfNeeded: self.randomInt())) },
                 { .wasmi64(self.randomInt()) },
-                { .externref })
+                { .externref },
+                { .i31ref },
+                { .anyref })
         case .wasm:
             // TODO: Add simd128 and nullrefs.
             return withEqualProbability(
@@ -7166,7 +7193,8 @@ public class ProgramBuilder {
                 { .wasmi64(self.randomInt()) },
                 { .externref },
                 { .exnref },
-                { .i31ref })
+                { .i31ref },
+                { .anyref })
         default:
             fatalError("Unsupported context \(context) for a WasmGlobal.")
         }
@@ -8803,7 +8831,10 @@ public class ProgramBuilder {
     @discardableResult
     static func constructIntlLanguageString() -> String {
         // TODO(Manishearth) Generate more interesting locales than just the builtins
+        // Foundation uses underscores as separators (e.g. "sr_Cyrl_ME"), which are not valid in
+        // BCP 47 language tags and would make Intl throw a RangeError.
         return chooseUniform(from: Locale.availableIdentifiers)
+            .replacingOccurrences(of: "_", with: "-")
     }
 
     // Obtained by calling Intl.supportedValuesOf("unit") in a browser
@@ -9000,7 +9031,7 @@ public class ProgramBuilder {
         let options = createOptionsBag(
             .jsIntlDisplayNamesSettings,
             predefined: ["type": loadString(type)])
-        construct(ctor, withArgs: [locale, options])
+        let displayNames = construct(ctor, withArgs: [locale, options])
         let code =
             switch type {
             case "language":
@@ -9021,6 +9052,6 @@ public class ProgramBuilder {
             default:
                 String.random(ofLength: 4)
             }
-        return callMethod("of", on: ctor, withArgs: [loadString(code)])
+        return callMethod("of", on: displayNames, withArgs: [loadString(code)])
     }
 }

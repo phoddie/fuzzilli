@@ -4047,6 +4047,76 @@ struct ProgramBuilderTests {
         }
     }
 
+    @Test func testMapAndSetGenerators() {
+        let fuzzer = makeMockFuzzer()
+        let numPrograms = 30
+
+        for (generatorName, expectedType) in [
+            ("MapGenerator", ILType.jsMap), ("SetGenerator", ILType.jsSet),
+        ] {
+            let generator = fuzzer.codeGenerators.filter { $0.name == generatorName }[0]
+            for _ in 0..<numPrograms {
+                fuzzer.sync {
+                    let b = fuzzer.makeBuilder()
+                    b.loadInt(123)
+
+                    let numGeneratedInstructions = b.complete(generator: generator, withBudget: 10)
+                    #expect(numGeneratedInstructions > 0)
+                    // The return values of set() / add() alias the collection and are hidden.
+                    #expect(
+                        b.visibleVariables.filter { b.type(of: $0).Is(expectedType) }.count == 1)
+                    let _ = b.finalize()
+                }
+            }
+        }
+    }
+
+    @Test func testIteratorGenerators() {
+        let fuzzer = makeMockFuzzer()
+        let numPrograms = 30
+
+        for (generatorName, receiverType) in [
+            ("ArrayIteratorGenerator", ILType.jsArray),
+            ("MapIteratorGenerator", ILType.jsMap),
+            ("SetIteratorGenerator", ILType.jsSet),
+            ("StringIteratorGenerator", ILType.jsString),
+            ("IteratorFromIterableGenerator", ILType.iterable()),
+        ] {
+            let generator = fuzzer.codeGenerators.filter { $0.name == generatorName }[0]
+            for _ in 0..<numPrograms {
+                fuzzer.sync {
+                    let b = fuzzer.makeBuilder()
+                    b.loadInt(123)
+
+                    let numGeneratedInstructions = b.complete(generator: generator, withBudget: 10)
+                    #expect(numGeneratedInstructions > 0)
+                    #expect(b.randomVariable(ofType: receiverType) != nil)
+                    #expect(b.randomVariable(ofType: .jsIterator) != nil)
+                    let _ = b.finalize()
+                }
+            }
+        }
+    }
+
+    @Test func testIteratorGeneratorTermination() {
+        let fuzzer = makeMockFuzzer()
+        let generator = fuzzer.codeGenerators.filter { $0.name == "IteratorGenerator" }[0]
+
+        fuzzer.sync {
+            let b = fuzzer.makeBuilder()
+            let numGeneratedInstructions = b.complete(generator: generator, withBudget: 10)
+            #expect(numGeneratedInstructions > 0)
+            #expect(b.randomVariable(ofType: .iterable()) != nil)
+            let program = b.finalize()
+
+            // The generated iterator's next() method must stay done once its counter reaches 0
+            // (using `<=` rather than `==`) so repeated iteration does not loop indefinitely.
+            let comparisons = program.code.compactMap { $0.op as? Compare }
+            #expect(comparisons.count == 1)
+            #expect(comparisons[0].op == .lessThanOrEqual)
+        }
+    }
+
     /// Test that scheduling a dynamic import while in the .bundle context succeeds.
     @Test func testBundleDynamicImportScheduling() {
         let config = Configuration(logLevel: .error, generateBundle: true)
@@ -5328,6 +5398,66 @@ struct ProgramBuilderTests {
                         return false
                     })
             }
+        }
+    }
+
+    @Test func testStringShapeGenerator() {
+        // Verify V8 profile builtins for externalize-string extension across all 4 V8 profiles.
+        for profileName in ["v8", "v8Sandbox", "v8holefuzzing", "v8Dumpling"] {
+            let profile = profiles[profileName]!
+            #expect(
+                profile.additionalBuiltins["externalizeString"]
+                    == .function([.plain(.jsString)] => .undefined))
+            #expect(profile.additionalBuiltins["kExternalStringMinOneByteLength"] == .integer)
+            #expect(profile.additionalBuiltins["kExternalStringMinTwoByteLength"] == .integer)
+            #expect(
+                profile.additionalBuiltins["kExternalStringMinOneByteCachedLength"] == .integer)
+            #expect(
+                profile.additionalBuiltins["kExternalStringMinTwoByteCachedLength"] == .integer)
+        }
+
+        let env = JavaScriptEnvironment(
+            additionalBuiltins: v8Profile.additionalBuiltins,
+            additionalObjectGroups: v8Profile.additionalObjectGroups,
+            additionalEnumerations: v8Profile.additionalEnumerations)
+        let fuzzer = makeMockFuzzer(environment: env)
+        fuzzer.sync {
+            // Standalone invocations with a non-string visible variable (no `.jsString` in scope):
+            // each invocation must succeed without crashing, produce exactly one new visible
+            // `.jsString`, avoid `Eval`, and lift cleanly.
+            for _ in 0..<200 {
+                let b = fuzzer.makeBuilder()
+                _ = b.loadInt(42)
+                #expect(b.visibleVariables.count == 1)
+                let numInstrs = b.complete(generator: StringShapeGenerator, withBudget: 10)
+                #expect(numInstrs > 0)
+                #expect(b.visibleVariables.count == 2)
+                #expect(b.type(of: b.visibleVariables[1]) == .jsString)
+                let program = b.finalize()
+                #expect(!program.code.contains { $0.op is Eval })
+                let lifted = fuzzer.lifter.lift(program)
+                #expect(!lifted.isEmpty)
+            }
+
+            // Chained invocations with pre-existing `.jsString` variables (including empty,
+            // 1-char, numeric, and previously shaped strings).
+            let b = fuzzer.makeBuilder()
+            _ = b.loadString("")
+            _ = b.loadString("a")
+            _ = b.loadString("1234")
+            _ = b.loadString("hello")
+            for _ in 0..<50 {
+                let before = b.visibleVariables.count
+                let numInstrs = b.complete(generator: StringShapeGenerator, withBudget: 10)
+                #expect(numInstrs > 0)
+                #expect(b.visibleVariables.count == before + 1)
+                let produced = b.visibleVariables.last!
+                #expect(b.type(of: produced) == .jsString)
+            }
+            let program = b.finalize()
+            #expect(!program.code.contains { $0.op is Eval })
+            let lifted = fuzzer.lifter.lift(program)
+            #expect(!lifted.isEmpty)
         }
     }
 }

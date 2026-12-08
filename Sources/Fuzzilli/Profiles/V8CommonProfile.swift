@@ -149,25 +149,25 @@ public let V8AllocationTimeoutGenerator = CodeGenerator("AllocationTimeoutGenera
     // Repeated GCs are expensive, so only rarely use an interval.
     let interval = probability(0.1) ? Int64.random(in: 100...10000) : -1
     let timeout = Int64.random(in: 0...(Bool.random() ? 10 : 100))  // prefer small values
-    b.eval("%SetAllocationTimeout(%@, %@)", with: [b.loadInt(interval), b.loadInt(timeout)])
+    b.v8Native.setAllocationTimeout(b.loadInt(interval), b.loadInt(timeout))
 }
 
 public let V8DispatchTableGCIntervalGenerator = CodeGenerator("DispatchTableGCIntervalGenerator") {
     b in
     let interval = Int64.random(in: 1...10)
-    b.eval("%SetDispatchTableGCInterval(%@)", with: [b.loadInt(interval)])
+    b.v8Native.setDispatchTableGCInterval(b.loadInt(interval))
 }
 
 public let V8MajorGcGenerator = CodeGenerator("MajorGcGenerator") { b in
     // Differently to `gc()`, this intrinsic is registered with less effects, preventing fewer
     // optimizations in V8's optimizing compilers.
-    b.eval("%MajorGCForCompilerTesting()")
+    b.v8Native.majorGCForCompilerTesting()
 }
 
 // Simulates young generation (New Space) exhaustion, forcing subsequent allocations onto
 // the runtime allocation slow path and triggering a scavenge (minor GC).
 public let V8SimulateNewspaceFullGenerator = CodeGenerator("SimulateNewspaceFullGenerator") { b in
-    b.eval("%SimulateNewspaceFull()")
+    b.v8Native.simulateNewspaceFull()
 }
 
 public let ForceJITCompilationThroughLoopGenerator = CodeGenerator(
@@ -202,9 +202,9 @@ func chooseArgumentLists(_ b: ProgramBuilder, forCalling f: Variable) -> (
     return (argumentLists[0], argumentLists[1], argumentLists[2], argumentLists[3])
 }
 
-private func forceCompilationGenerator(_ generatorName: String, optimizeName: String)
-    -> CodeGenerator
-{
+private func forceCompilationGenerator(
+    _ generatorName: String, optimize: @escaping (V8NativesBuilder, Variable) -> Void
+) -> CodeGenerator {
     return CodeGenerator(generatorName, inputs: .required(.function())) { b, f in
         assert(b.type(of: f).Is(.function()))
         let (args1, args2, args3, args4) = chooseArgumentLists(b, forCalling: f)
@@ -213,22 +213,24 @@ private func forceCompilationGenerator(_ generatorName: String, optimizeName: St
 
         b.callFunction(f, withArgs: args1, guard: guardCalls)
 
-        b.eval("%PrepareFunctionForOptimization(%@)", with: [f])
+        b.v8Native.prepareFunctionForOptimization(f)
 
         b.callFunction(f, withArgs: args2, guard: guardCalls)
         b.callFunction(f, withArgs: args3, guard: guardCalls)
 
-        b.eval("%\(optimizeName)(%@)", with: [f])
+        optimize(b.v8Native, f)
 
         b.callFunction(f, withArgs: args4, guard: guardCalls)
     }
 }
 
 public let ForceTurboFanCompilationGenerator = forceCompilationGenerator(
-    "ForceTurboFanCompilationGenerator", optimizeName: "OptimizeFunctionOnNextCall")
+    "ForceTurboFanCompilationGenerator"
+) { $0.optimizeFunctionOnNextCall($1) }
 
 public let ForceMaglevCompilationGenerator = forceCompilationGenerator(
-    "ForceMaglevCompilationGenerator", optimizeName: "OptimizeMaglevOnNextCall")
+    "ForceMaglevCompilationGenerator"
+) { $0.optimizeMaglevOnNextCall($1) }
 
 public let ForceWasmTurboFanCompilationGenerator = CodeGenerator(
     "ForceWasmTurboFanCompilationGenerator",
@@ -240,7 +242,7 @@ public let ForceWasmTurboFanCompilationGenerator = CodeGenerator(
     let guardCalls = probability(0.5)
     let args1 = b.findOrGenerateArguments(forSignature: signature)
     b.callFunction(f, withArgs: args1, guard: guardCalls)
-    b.eval("%WasmTierUpFunction(%@)", with: [f])
+    b.v8Native.wasmTierUpFunction(f)
     let args2 = probability(0.5) ? args1 : b.findOrGenerateArguments(forSignature: signature)
     b.callFunction(f, withArgs: args2, guard: guardCalls)
 }
@@ -261,11 +263,11 @@ public let ForceOsrGenerator = CodeGenerator(
                 using: .equal)
             b.buildIf(condition) {
                 if probability(0.2) {
-                    b.eval("%BaselineOsr()")
+                    b.v8Native.baselineOsr()
                 } else if probability(0.8) {
-                    b.eval("%OptimizeOsr()")
+                    b.v8Native.optimizeOsr()
                 } else {
-                    b.eval("%OptimizeOsr(%@)", with: [b.loadInt(1)])
+                    b.v8Native.optimizeOsr(b.loadInt(1))
                 }
             }
         },
@@ -281,21 +283,21 @@ public let ForceOsrGenerator = CodeGenerator(
 public let NeverOptimizeFunctionGenerator = CodeGenerator(
     "NeverOptimizeFunctionGenerator", inputs: .required(.function())
 ) { b, f in
-    b.eval("%NeverOptimizeFunction(%@)", with: [f])
+    b.v8Native.neverOptimizeFunction(f)
 }
 
 // Marks a function so that V8's optimizing compilers will not eagerly inline it.
 public let DisableEagerInliningGenerator = CodeGenerator(
     "DisableEagerInliningGenerator", inputs: .required(.function())
 ) { b, f in
-    b.eval("%DisableEagerInlining(%@)", with: [f])
+    b.v8Native.disableEagerInlining(f)
 }
 
 // Compiles the given function to Sparkplug baseline code.
 public let CompileBaselineGenerator = CodeGenerator(
     "CompileBaselineGenerator", inputs: .required(.function())
 ) { b, f in
-    b.eval("%CompileBaseline(%@)", with: [f])
+    b.v8Native.compileBaseline(f)
     let (arguments, matches) = b.randomArguments(forCallingGuardableFunction: f)
     b.callFunction(f, withArgs: arguments, guard: !matches)
 }
@@ -304,7 +306,7 @@ public let CompileBaselineGenerator = CodeGenerator(
 public let DeoptimizeFunctionGenerator = CodeGenerator(
     "DeoptimizeFunctionGenerator", inputs: .required(.function())
 ) { b, f in
-    b.eval("%DeoptimizeFunction(%@)", with: [f])
+    b.v8Native.deoptimizeFunction(f)
     if probability(0.5) {
         let (arguments, matches) = b.randomArguments(forCallingGuardableFunction: f)
         b.callFunction(f, withArgs: arguments, guard: !matches)
@@ -313,12 +315,16 @@ public let DeoptimizeFunctionGenerator = CodeGenerator(
 
 // Deoptimizes the currently executing function if it is optimized.
 public let DeoptimizeNowGenerator = CodeGenerator("DeoptimizeNowGenerator") { b in
-    b.eval(probability(0.5) ? "%DeoptimizeNow()" : "%_DeoptimizeNow()")
+    if probability(0.5) {
+        b.v8Native.deoptimizeNow()
+    } else {
+        b.v8Native.inlineDeoptimizeNow()
+    }
 }
 
 // Toggles forcing slow paths in builtins and runtime functions.
 public let SetForceSlowPathGenerator = CodeGenerator("SetForceSlowPathGenerator") { b in
-    b.eval(probability(0.5) ? "%SetForceSlowPath(true)" : "%SetForceSlowPath(false)")
+    b.v8Native.setForceSlowPath(probability(0.5))
 }
 
 public let WorkerGenerator = CodeGenerator("WorkerGenerator") { b in
@@ -440,80 +446,251 @@ public let RealmCodeStringGenerator = CodeGenerator(
     ])
 
 public let WasmStructGenerator = CodeGenerator("WasmStructGenerator") { b in
-    b.eval("%WasmStruct()", hasOutput: true)
+    b.v8Native.wasmStruct()
 }
 
 public let WasmArrayGenerator = CodeGenerator("WasmArrayGenerator") { b in
-    b.eval("%WasmArray()", hasOutput: true)
+    b.v8Native.wasmArray()
 }
 
 public let SharedObjectGenerator = CodeGenerator("SharedObjectGenerator", inputs: .one) { b, v in
-    b.eval("%ShareObject(%@)", with: [v], hasOutput: true)
+    b.v8Native.shareObject(v)
 }
 
 public let ArrayBufferDetachGenerator = CodeGenerator(
     "ArrayBufferDetachGenerator", inputs: .required(.jsArrayBuffer)
 ) { b, buffer in
     if probability(0.8) {
-        b.eval("%ArrayBufferDetach(%@)", with: [buffer])
+        b.v8Native.arrayBufferDetach(buffer)
     } else {
         // Setting a detach key overwrites JSArrayBuffer::views_or_detach_key_
         // with a Cell, which disables single-view tracking in AttachView and
         // TryDetachViews. Sometimes leave the buffer attached so subsequent
         // view creations or transfers observe has_detach_key().
         let key = b.randomJsVariable()
-        b.eval("%ArrayBufferSetDetachKey(%@, %@)", with: [buffer, key])
+        b.v8Native.arrayBufferSetDetachKey(buffer, key)
         if probability(0.8) {
-            b.eval("%ArrayBufferDetach(%@, %@)", with: [buffer, key])
+            b.v8Native.arrayBufferDetach(buffer, key)
         }
     }
 }
 
 public let HoleNanGenerator = CodeGenerator("HoleNanGenerator") { b in
-    b.eval("%GetHoleNaN()", hasOutput: true)
+    b.v8Native.getHoleNaN()
 }
 
 public let UndefinedNanGenerator = CodeGenerator("UndefinedNanGenerator") { b in
-    b.eval("%GetUndefinedNaN()", hasOutput: true)
+    b.v8Native.getUndefinedNaN()
 }
 
 public let UndetectableGenerator = CodeGenerator("UndetectableGenerator") { b in
-    b.eval("%GetUndetectable()", hasOutput: true)
+    b.v8Native.getUndetectable()
 }
 
 public let HeapNumberGenerator = CodeGenerator("HeapNumberGenerator", inputs: .preferred(.integer))
 { b, value in
     // This generator prefers an integer input as these have a high chance of being representable as
     // a Smi, meaning that we often end up with a HeapNumber that didn't have to be materialized.
-    b.eval("%AllocateHeapNumberWithValue(%@)", with: [value], hasOutput: true)
+    b.v8Native.allocateHeapNumberWithValue(value)
 }
 
-public let StringShapeGenerator = CodeGenerator("StringShapeGenerator") { b in
+public let StringShapeGenerator = CodeGenerator("StringShapeGenerator", produces: [.jsString]) {
+    b in
+    // Strictly ASCII letters so keys are never parsed as numeric array indices by `{[s]: v}`.
+    let asciiLetters = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    // Genuine two-byte characters (> U+00FF): BMP snowman (U+2603) and astral rocket (U+1F680).
+    let twoByteChars = ["\u{2603}", "\u{1F680}"]
+
+    func randomAlpha(_ n: Int) -> String { String.random(ofLength: n, withCharSet: asciiLetters) }
+    func randomString(twoByte: Bool, length: Int) -> String {
+        guard twoByte else { return randomAlpha(length) }
+        let half = length / 2
+        return randomAlpha(half) + chooseUniform(from: twoByteChars)
+            + randomAlpha(length - half - 1)
+    }
+
+    @discardableResult
+    func hidden(_ v: Variable) -> Variable {
+        b.hide(v)
+        return v
+    }
+
+    // Computed-property object creation (`{[s]: v}`) triggers V8's in-place string
+    // internalization (OldSpace Cons -> Thin, External -> ExternalInternalized, OldSpace Seq ->
+    // Internalized) in pure JS without `%` intrinsics or `b.eval`, keeping static `.jsString`
+    // typing and mutator/inliner compatibility.
+    func internalizeInPlace(_ s: Variable) {
+        hidden(b.buildObjectLiteral { $0.addComputedProperty(s, as: b.randomJsVariable()) })
+    }
+
+    func makeExternalizable(_ s: Variable, twoByte: Bool = false) -> Variable {
+        let fn = hidden(
+            b.createNamedVariable(
+                forBuiltin: twoByte
+                    ? "createExternalizableTwoByteString" : "createExternalizableString"))
+        return b.callFunction(fn, withArgs: [s])
+    }
+
+    func externalize(_ s: Variable) {
+        // Guard against already-externalized strings (e.g. if spliced into a loop).
+        let ext = hidden(b.createNamedVariable(forBuiltin: "externalizeString"))
+        hidden(b.callFunction(ext, withArgs: [s], guard: true))
+    }
+
+    // Use `.concat(...)` to prevent V8 parser constant-folding (`"a" + "b"` folds to a literal),
+    // with a >= 13-char suffix to meet `ConsString::kMinLength`.
+    func makeCons(twoByte: Bool, allowExisting: Bool = true) -> Variable {
+        let lhs =
+            (allowExisting && probability(0.5)
+                ? b.randomVariable(ofType: .jsString) : nil)
+            ?? hidden(
+                b.loadString(randomString(twoByte: twoByte && probability(0.3), length: 6)))
+        let rhs = hidden(b.loadString(randomString(twoByte: twoByte, length: 16)))
+        return b.callMethod("concat", on: lhs, withArgs: [rhs])
+    }
+
     withEqualProbability(
         {
-            // Use one random input string (can be 1-byte or 2-byte etc.) and a predefined second
-            // string so that the string is guaranteed to be long enough for emitting a cons string.
-            let lhs = b.randomVariable(forUseAs: .jsString)
-            let rhs = b.loadString("ConsStringConcatenation")
-            b.hide(rhs)
-            b.eval("%ConstructConsString(%@, %@)", with: [lhs, rhs], hasOutput: true)
+            // 1. ConsString (1-byte, 2-byte, mixed, and optionally flattened in-place).
+            let cons = makeCons(twoByte: Bool.random())
+            if probability(0.25) {
+                hidden(b.callMethod("charCodeAt", on: cons, withArgs: [hidden(b.loadInt(0))]))
+            }
         },
         {
-            let str = b.loadString(
-                Bool.random() ? "Long enough 1-byte string" : "Long enoµgh 2-byte string")
-            b.hide(str)
-            let offset = b.loadInt(Int64.random(in: 1...5))
-            b.eval("%ConstructSlicedString(%@, %@)", with: [str, offset], hasOutput: true)
+            // 2. SlicedString (1-byte, 2-byte, 2-byte containing only 1-byte chars, slices of
+            //    ConsStrings via runtime flattening, and slices over ExternalString parents).
+            let offset = Int64.random(in: 1...5)
+            let parent: Variable = withEqualProbability(
+                { hidden(b.loadString(randomAlpha(22))) },
+                {
+                    // Either keep the 2-byte char inside the slice or place a BMP 2-byte char
+                    // before `offset` (`SLICED_TWO_BYTE` containing only 1-byte chars).
+                    let str =
+                        Bool.random()
+                        ? randomString(twoByte: true, length: 22) : "\u{2603}" + randomAlpha(22)
+                    return hidden(b.loadString(str))
+                },
+                { hidden(makeCons(twoByte: Bool.random())) },
+                {
+                    let ext = hidden(
+                        makeExternalizable(
+                            hidden(makeCons(twoByte: Bool.random(), allowExisting: false))))
+                    externalize(ext)
+                    return ext
+                }
+            )
+            _ = b.callMethod("slice", on: parent, withArgs: [hidden(b.loadInt(offset))])
         },
         {
-            let str = b.randomVariable(forUseAs: .jsString)
-            b.eval("%ConstructInternalizedString(%@)", with: [str], hasOutput: true)
+            // 3. OldSpace ThinString (survives minor GC via `createExternalizableString` promotion)
+            //    with optional `Thin -> ExternalInternalized` transition of `s->actual()`.
+            let s = makeExternalizable(hidden(makeCons(twoByte: Bool.random())))
+            internalizeInPlace(s)
+            if probability(0.3) {
+                externalize(s)
+            }
         },
         {
-            let str = b.loadString(
-                Bool.random() ? "Long enough 1-byte string" : "Long enoµgh 2-byte string")
-            b.hide(str)
-            b.eval("%ConstructThinString(%@)", with: [str], hasOutput: true)
+            // 4. Cached External & ExternalInternalized strings (1-byte, real 2-byte, and
+            //    2-byte storage containing only 1-byte chars).
+            switch Int.random(in: 0..<100) {
+            case 0..<25:
+                // Internalized -> ExternalInternalized.
+                let lit = hidden(b.loadString(randomString(twoByte: Bool.random(), length: 20)))
+                externalize(makeExternalizable(lit))
+            case 25..<40:
+                // Two-byte external string holding only one-byte characters.
+                externalize(
+                    makeExternalizable(hidden(b.loadString(randomAlpha(20))), twoByte: true))
+            default:
+                // Cons -> External, optionally followed by External -> ExternalInternalized.
+                let twoByte = Bool.random()
+                let s = makeExternalizable(
+                    hidden(makeCons(twoByte: twoByte, allowExisting: twoByte)))
+                externalize(s)
+                if Bool.random() {
+                    internalizeInPlace(s)
+                }
+            }
+        },
+        {
+            // 5. Uncached External & Uncached ExternalInternalized strings (1-byte / 2-byte).
+            //    Slice to `kExternalStringMin*CachedLength - 1` to stay below the cached threshold.
+            let twoByte = Bool.random()
+            let internalize = Bool.random()
+            let forceTwoByteCopy = twoByte && !internalize && Bool.random()
+            let baseStr: String
+            if !twoByte || forceTwoByteCopy {
+                baseStr = randomAlpha(18)
+            } else if internalize {
+                // Random BMP 2-byte char at index 1 avoids string-table collisions at length 2.
+                let bmp = String(Unicode.Scalar(UInt32.random(in: 0x2600...0x26FF))!)
+                baseStr = randomAlpha(1) + bmp + randomAlpha(16)
+            } else {
+                baseStr = randomAlpha(1) + chooseUniform(from: twoByteChars) + randomAlpha(16)
+            }
+            let limit = hidden(
+                b.createNamedVariable(
+                    forBuiltin: twoByte
+                        ? "kExternalStringMinTwoByteCachedLength"
+                        : "kExternalStringMinOneByteCachedLength"))
+            let short = hidden(
+                b.callMethod(
+                    "slice", on: hidden(b.loadString(baseStr)),
+                    withArgs: [hidden(b.loadInt(1)), limit]))
+            let s = makeExternalizable(short, twoByte: forceTwoByteCopy)
+            if internalize {
+                // Must internalize before externalizing (externalizing first yields a ThinString).
+                internalizeInPlace(s)
+            }
+            externalize(s)
+        },
+        {
+            // 6. Seq & Internalized edge cases: SeqTwoByte with 1-byte chars, ill-formed UTF-16
+            //    lone/reversed surrogates (SeqTwoByte & InternalizedTwoByte), fresh SeqOneByte,
+            //    and dynamically internalized 1-byte strings.
+            withEqualProbability(
+                {
+                    _ = makeExternalizable(hidden(b.loadString(randomAlpha(20))), twoByte: true)
+                },
+                {
+                    // Ill-formed UTF-16 lone/reversed surrogates (`isWellFormed() === false`).
+                    // Use >= 3 code units when promoting via `createExternalizableString` so
+                    // length >= kExternalStringMinTwoByteLength on all builds.
+                    let internalize = Bool.random()
+                    let hi = Int64.random(in: 0xD800...0xDBFF)
+                    let lo = Int64.random(in: 0xDC00...0xDFFF)
+                    let a1 = Int64.random(in: 0x61...0x7A)
+                    let a2 = Int64.random(in: 0x61...0x7A)
+                    let units: [Int64] =
+                        internalize
+                        ? withEqualProbability(
+                            { [hi, a1, a2] }, { [a1, lo, a2] }, { [lo, hi, a1] },
+                            { [a1, hi, 0x2603, lo] })
+                        : withEqualProbability(
+                            { [hi] }, { [lo] }, { [lo, hi] }, { [a1, hi, 0x2603, lo, a2] })
+                    let stringCtor = hidden(b.createNamedVariable(forBuiltin: "String"))
+                    let surr = b.callMethod(
+                        "fromCharCode", on: stringCtor,
+                        withArgs: units.map { hidden(b.loadInt($0)) })
+                    if internalize {
+                        let s = makeExternalizable(hidden(surr))
+                        internalizeInPlace(s)
+                    }
+                },
+                {
+                    // Short 1-byte slice (length 7: < 13 copies to SeqOneByte, >= max
+                    // kExternalStringMinOneByteLength across all builds).
+                    let short = b.callMethod(
+                        "slice", on: hidden(b.loadString(randomAlpha(16))),
+                        withArgs: [hidden(b.loadInt(1)), hidden(b.loadInt(8))])
+                    if Bool.random() {
+                        let s = makeExternalizable(hidden(short))
+                        internalizeInPlace(s)
+                    }
+                }
+            )
         }
     )
 }
@@ -767,7 +944,7 @@ public let MapTransitionFuzzer = ProgramTemplate("MapTransitionFuzzer") { b in
 
     // Finally, run HeapObjectVerify on all our generated objects (that are still in scope).
     for obj in b.visibleVariables where b.type(of: obj).Is(objType) {
-        b.eval("%HeapObjectVerify(%@)", with: [obj])
+        b.v8Native.heapObjectVerify(obj)
     }
 }
 
@@ -948,13 +1125,13 @@ public let V8RegExpFuzzer = ProgramTemplate("RegExpFuzzer") { b in
         b.doReturn(resultVar)
     }
 
-    b.eval("%SetForceSlowPath(false)")
+    b.v8Native.setForceSlowPath(false)
     // compile the regexp once
     b.callFunction(f)
     let resFast = b.callFunction(f)
-    b.eval("%SetForceSlowPath(true)")
+    b.v8Native.setForceSlowPath(true)
     let resSlow = b.callFunction(f)
-    b.eval("%SetForceSlowPath(false)")
+    b.v8Native.setForceSlowPath(false)
 
     b.build(n: 15)
 }
@@ -995,7 +1172,7 @@ public let HomomorphicFeedbackFuzzer = ProgramTemplate("HomomorphicFeedbackFuzze
         b.doReturn(b.randomJsVariable())
     }
 
-    b.eval("%PrepareFunctionForOptimization(%@)", with: [f])
+    b.v8Native.prepareFunctionForOptimization(f)
 
     // Call the target function with 5 of the objects (but not all)
     let warmupObjects = Array(objects.prefix(5))
@@ -1006,7 +1183,7 @@ public let HomomorphicFeedbackFuzzer = ProgramTemplate("HomomorphicFeedbackFuzze
         b.callFunction(f, withArgs: [obj])
     }
 
-    b.eval("%OptimizeFunctionOnNextCall(%@)", with: [f])
+    b.v8Native.optimizeFunctionOnNextCall(f)
 
     // Call the target function with all the objects
     let allObjectsArray = b.createArray(with: objects)
@@ -1031,7 +1208,7 @@ public let IndirectLazyDeoptFuzzer = ProgramTemplate("IndirectLazyDeoptFuzzer") 
     let triggerFunctionParams = b.randomParameters()
     let triggerLazyDeopt = b.buildPlainFunction(with: triggerFunctionParams) { args in
         b.build(n: 10)
-        b.eval("%DeoptimizeFunction(%@)", with: [dummyFct])
+        b.v8Native.deoptimizeFunction(dummyFct)
     }
     let realFct = b.buildPlainFunction(with: mainFunctionParams) { args in
         // Hopefully this code will use `triggerLazyDeopt` somehow:
@@ -1043,9 +1220,9 @@ public let IndirectLazyDeoptFuzzer = ProgramTemplate("IndirectLazyDeoptFuzzer") 
     b.reassign(variable: dummyFct, value: realFct)
     let args = b.randomArguments(forCalling: realFct)
     let guardCalls = probability(0.5)
-    b.eval("%PrepareFunctionForOptimization(%@)", with: [realFct])
+    b.v8Native.prepareFunctionForOptimization(realFct)
     b.callFunction(realFct, withArgs: args, guard: guardCalls)
-    b.eval("%OptimizeFunctionOnNextCall(%@)", with: [realFct])
+    b.v8Native.optimizeFunctionOnNextCall(realFct)
     b.callFunction(realFct, withArgs: args, guard: guardCalls)
 }
 
@@ -1069,7 +1246,7 @@ public let RecursiveLazyDeoptFuzzer = ProgramTemplate("RecursiveLazyDeoptFuzzer"
         }
         // Mark the function for deoptimization. Due to the recursive pattern above, on the outer
         // stack frames this should trigger a lazy deoptimization.
-        b.eval("%DeoptimizeNow();")
+        b.v8Native.deoptimizeNow()
         b.build(n: 30)
         b.doReturn(b.randomJsVariable())
     }
@@ -1078,9 +1255,9 @@ public let RecursiveLazyDeoptFuzzer = ProgramTemplate("RecursiveLazyDeoptFuzzer"
     b.reassign(variable: dummyFct, value: realFct)
     let args = b.randomArguments(forCalling: realFct)
     let guardCalls = probability(0.5)
-    b.eval("%PrepareFunctionForOptimization(%@)", with: [realFct])
+    b.v8Native.prepareFunctionForOptimization(realFct)
     b.callFunction(realFct, withArgs: args, guard: guardCalls)
-    b.eval("%OptimizeFunctionOnNextCall(%@)", with: [realFct])
+    b.v8Native.optimizeFunctionOnNextCall(realFct)
     // Call the function.
     b.callFunction(realFct, withArgs: args, guard: guardCalls)
 }
@@ -1140,7 +1317,7 @@ public let WasmDeoptFuzzer = WasmProgramTemplate("WasmDeoptFuzzer") { b in
         var args = b.findOrGenerateArguments(forSignature: mainSignatureJS)
         args[0] = useTable64 ? b.loadBigInt(Int64(index)) : b.loadInt(Int64(index))
         b.callFunction(mainFct, withArgs: args)
-        b.eval("%WasmTierUpFunction(%@)", with: [mainFct])
+        b.v8Native.wasmTierUpFunction(mainFct)
         b.callFunction(mainFct, withArgs: args)
     }
 }
@@ -1235,15 +1412,15 @@ public let WasmInJsInliningFuzzer = WasmProgramTemplate("WasmInJsInliningFuzzer"
     b.setProperty(
         "valueOf", of: lazyDeoptTrigger,
         to: b.buildArrowFunction(with: .parameters(n: 0)) { _ in
-            b.eval("%DeoptimizeFunction(%@);", with: [jsFct])
+            b.v8Native.deoptimizeFunction(jsFct)
         })
 
     // Collect feedback and tier-up the JS function, potentially triggering some wasm-into-js
     // inlining. Use two different arguments to increase the chance for differneces in behavior
     // between the feedback collection and the optimized run.
-    b.eval("%PrepareFunctionForOptimization(%@)", with: [jsFct])
+    b.v8Native.prepareFunctionForOptimization(jsFct)
     b.callFunction(jsFct, withArgs: [b.randomJsVariable()], guard: true)
-    b.eval("%OptimizeFunctionOnNextCall(%@)", with: [jsFct])
+    b.v8Native.optimizeFunctionOnNextCall(jsFct)
     b.callFunction(jsFct, withArgs: [b.randomJsVariable()], guard: true)
 }
 
@@ -1276,7 +1453,7 @@ public let WasmTurbofanFuzzer = WasmProgramTemplate("WasmTurbofanFuzzer") { b in
     var args = b.findOrGenerateArguments(forSignature: jsSignature)
     b.callFunction(wasmFct, withArgs: args)
     // Force tier-up (Turbofan compilation).
-    b.eval("%WasmTierUpFunction(%@)", with: [wasmFct])
+    b.v8Native.wasmTierUpFunction(wasmFct)
     b.callFunction(wasmFct, withArgs: args)
 }
 
@@ -1346,7 +1523,7 @@ public let WasmFastCallFuzzer = WasmProgramTemplate("WasmFastCallFuzzer") { b in
 
     for (methodName, _) in m.getExportedMethods() {
         let exportedMethod = b.getProperty(methodName, of: exports)
-        b.eval("%WasmTierUpFunction(%@)", with: [exportedMethod])
+        b.v8Native.wasmTierUpFunction(exportedMethod)
         let args = b.findOrGenerateArguments(forSignature: wrappedSig)
         b.callMethod(methodName, on: exports, withArgs: args)
     }
@@ -1373,12 +1550,12 @@ public let FastApiCallFuzzer = ProgramTemplate("FastApiCallFuzzer") { b in
     let guardCalls = probability(0.5)
     b.callFunction(f, withArgs: args, guard: guardCalls)
 
-    b.eval("%PrepareFunctionForOptimization(%@)", with: [f])
+    b.v8Native.prepareFunctionForOptimization(f)
 
     b.callFunction(f, withArgs: args, guard: guardCalls)
     b.callFunction(f, withArgs: args, guard: guardCalls)
 
-    b.eval("%OptimizeFunctionOnNextCall(%@)", with: [f])
+    b.v8Native.optimizeFunctionOnNextCall(f)
 
     b.callFunction(f, withArgs: args, guard: guardCalls)
 
@@ -1462,14 +1639,14 @@ private func turbofanTierUpCallFuzzer(
         // Collect feedback and optimize the function.
         // Guard all calls. The path where they throw is still interesting as there are
         // optimizations that affect the unwinding logic which we'd like to get coverage for as well.
-        b.eval("%PrepareFunctionForOptimization(%@)", with: [optimizedFunction])
+        b.v8Native.prepareFunctionForOptimization(optimizedFunction)
         b.callFunction(
             optimizedFunction, withArgs: b.randomArguments(forCalling: optimizedFunction),
             guard: true)
         b.callFunction(
             optimizedFunction, withArgs: b.randomArguments(forCalling: optimizedFunction),
             guard: true)
-        b.eval("%OptimizeFunctionOnNextCall(%@)", with: [optimizedFunction])
+        b.v8Native.optimizeFunctionOnNextCall(optimizedFunction)
         b.callFunction(
             optimizedFunction, withArgs: b.randomArguments(forCalling: optimizedFunction),
             guard: true)
@@ -1482,7 +1659,7 @@ private func turbofanTierUpCallFuzzer(
 public let TurbofanTierUpNonInlinedCallFuzzer = turbofanTierUpCallFuzzer(
     "TurbofanTierUpNonInlinedCallFuzzer"
 ) { b, unoptimizedFunction in
-    b.eval("%NeverOptimizeFunction(%@)", with: [unoptimizedFunction])
+    b.v8Native.neverOptimizeFunction(unoptimizedFunction)
 }
 
 // Mark the callee as "don't eager inline" and gather feedback on it so that calling it from the
@@ -1490,8 +1667,8 @@ public let TurbofanTierUpNonInlinedCallFuzzer = turbofanTierUpCallFuzzer(
 public let TurbofanTierUpNotEagerInlinedCallFuzzer = turbofanTierUpCallFuzzer(
     "TurbofanTierUpNotEagerInlinedCallFuzzer"
 ) { b, notEagerlyInlinedFunction in
-    b.eval("%PrepareFunctionForOptimization(%@)", with: [notEagerlyInlinedFunction])
-    b.eval("%DisableEagerInlining(%@)", with: [notEagerlyInlinedFunction])
+    b.v8Native.prepareFunctionForOptimization(notEagerlyInlinedFunction)
+    b.v8Native.disableEagerInlining(notEagerlyInlinedFunction)
 }
 
 // Configure V8 invocation arguments. `forSandbox` is used by the V8SandboxProfile. As the sandbox
@@ -1627,9 +1804,6 @@ public func v8ProcessArgs(config: ProcessArgsConfig, forSandbox: Bool) -> [Strin
     //
     // Future features that should sometimes be enabled.
     //
-    if probability(0.1) {
-        args.append("--minor-ms")
-    }
 
     // Enable the shared heap.
     if probability(0.25) {

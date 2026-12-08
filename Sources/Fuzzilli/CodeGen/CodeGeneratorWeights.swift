@@ -33,6 +33,8 @@ public let codeGeneratorWeights = [
     "ObjectIntegrityLevelGenerator":            1,
     "IntArrayGenerator":                        10,
     "TypedArrayGenerator":                      20,
+    "MapGenerator":                             1,
+    "SetGenerator":                             1,
     "BuiltinObjectInstanceGenerator":           10,
     "ObjectBuilderFunctionGenerator":           10,
     "ObjectConstructorGenerator":               10,
@@ -240,6 +242,12 @@ public let codeGeneratorWeights = [
     "ApiMethodCallGenerator":                   15,
     "ApiFunctionCallGenerator":                 15,
     "VoidGenerator":                            1,
+    "ArrayIteratorGenerator":                   5,
+    "MapIteratorGenerator":                     5,
+    "SetIteratorGenerator":                     5,
+    "StringIteratorGenerator":                  5,
+    "IteratorFromIterableGenerator":            1,
+    "ManualIterationGenerator":                 1,
     "IteratorZipGenerator":                     1,
     "IteratorZipKeyedGenerator":                1,
     "IteratorChunkingGenerator":                1,
@@ -398,6 +406,7 @@ public let codeGeneratorWeights = [
     "WasmSimdStoreLaneGenerator":               5,
     "WasmSimdLoadLaneGenerator":                5,
     "WasmSimdLoadGenerator":                    5,
+    "WasmSimdRevecGenerator":                   5,
 
     "WasmSelectGenerator":                      10,
 
@@ -444,6 +453,7 @@ public let codeGeneratorWeights = [
     // These are only registered if the custom descriptors feature is enabled.
     "WasmCustomDescriptorsStructTypesGenerator":5,
     "WasmJSInteropConfigureAllArrayTypesGenerator": 5,
+    "WasmJSPrototypesConfigureAllGenerator":    5,
     "WasmRefGetDescGenerator":                  5,
     "WasmRefCastDescEqGenerator":               5,
     "WasmBranchOnCastDescEqGenerator":          5,

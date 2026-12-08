@@ -359,7 +359,8 @@ public class OperationMutator: BaseInstructionMutator {
                 wasmGlobal = .wasmi64(b.randomInt())
             case .externref,
                 .exnref,
-                .i31ref:
+                .i31ref,
+                .anyref:
                 return instr
             case .refFunc,
                 .imported:
@@ -369,7 +370,9 @@ public class OperationMutator: BaseInstructionMutator {
                 .indexExactRef:
                 fatalError("JS globals cannot have Wasm index types")
             }
-            newOp = CreateWasmGlobal(value: wasmGlobal, isMutable: probability(0.5))
+            newOp = CreateWasmGlobal(
+                value: wasmGlobal, isMutable: probability(0.5),
+                hasInitialValue: op.hasInitialValue)
         case .createWasmMemory(let op):
             let isShared = op.memType.isShared
             let isMemory64 = op.memType.isMemory64
@@ -495,7 +498,8 @@ public class OperationMutator: BaseInstructionMutator {
                         .wasmi32(Int32(truncatingIfNeeded: b.randomInt()))
                     case .wasmi64:
                         .wasmi64(b.randomInt())
-                    case ILType.wasmExternRef(), ILType.wasmExnRef(), ILType.wasmI31Ref():
+                    case ILType.wasmExternRef(), ILType.wasmExnRef(), ILType.wasmI31Ref(),
+                        ILType.wasmAnyRef():
                         oldWasmGlobal
                     default:
                         fatalError("unexpected/unimplemented Value Type!")
@@ -634,6 +638,17 @@ public class OperationMutator: BaseInstructionMutator {
             let shape = chooseUniform(from: WasmSimd128Shape.allCases)
             newOp = WasmSimd128Compare(
                 shape: shape, compareOpKind: b.randomSimd128CompareOpKind(shape))
+        case .wasmSimdSplat(let op):
+            let validKinds = WasmSimdSplat.Kind.allCases.filter {
+                $0.laneType() == op.kind.laneType()
+                    || b.randomVariable(ofType: $0.laneType()) != nil
+            }
+            let otherKinds = validKinds.filter { $0 != op.kind }
+            let newKind = chooseUniform(from: otherKinds.isEmpty ? validKinds : otherKinds)
+            if newKind.laneType() != op.kind.laneType() {
+                inouts[0] = b.randomVariable(ofType: newKind.laneType())!
+            }
+            newOp = WasmSimdSplat(newKind)
         case .wasmSimdExtractLane(let op):
             newOp = WasmSimdExtractLane(
                 kind: op.kind, lane: Int.random(in: 0..<op.kind.laneCount()))
@@ -652,9 +667,15 @@ public class OperationMutator: BaseInstructionMutator {
             newOp = WasmSimdLoadLane(
                 kind: kind, staticOffset: staticOffset,
                 lane: Int.random(in: 0..<kind.laneCount()))
-        case .wasmSimdLoad(_):
-            let kind = chooseUniform(from: WasmSimdLoad.Kind.allCases)
-            let staticOffset = randomWasmMemoryOffset(for: instr, b)
+        case .wasmSimdLoad(let op):
+            let kind =
+                probability(0.5)
+                ? op.kind
+                : chooseUniform(from: WasmSimdLoad.Kind.allCases)
+            let staticOffset =
+                kind != op.kind && probability(0.5)
+                ? op.staticOffset
+                : randomWasmMemoryOffset(for: instr, b)
             newOp = WasmSimdLoad(kind: kind, staticOffset: staticOffset)
         case .wasmBranchIf(let op):
             newOp = WasmBranchIf(
@@ -950,7 +971,6 @@ public class OperationMutator: BaseInstructionMutator {
             .wasmThrow(_),
             .wasmThrowRef(_),
             .wasmRethrow(_),
-            .wasmSimdSplat(_),
             .wasmBeginTypeGroup(_),
             .wasmEndTypeGroup(_),
             .wasmDefineArrayType(_),

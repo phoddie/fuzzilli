@@ -253,6 +253,30 @@ func makeObjectDestructForOfLoopGenerator(
     }
 }
 
+private func makeIteratorGenerator(_ name: String, _ type: ILType) -> CodeGenerator {
+    return CodeGenerator(
+        name,
+        // The input has to be .required to be the correct type, otherwise the "produces"
+        // of this code generator would not be correct, and that's a fatalError.
+        inputs: .required(type), produces: [.jsIterator]
+    ) {
+        b, obj in
+        let method = chooseUniform(from: ["entries", "keys", "values"])
+        b.callMethod(method, on: obj)
+    }
+}
+
+private func makeIteratorFromIterableGenerator(_ name: String, _ type: ILType) -> CodeGenerator {
+    return CodeGenerator(
+        name, inputs: .preferred(type), produces: [.jsIterator]
+    ) {
+        b, obj in
+        let iteratorConstructor = b.createNamedVariable(forBuiltin: "Iterator")
+        b.hide(iteratorConstructor)
+        b.callMethod("from", on: iteratorConstructor, withArgs: [obj])
+    }
+}
+
 private func randomAsyncAndGeneratorFlags() -> (isAsync: Bool, isGenerator: Bool) {
     switch Int.random(in: 0..<20) {
     case 0: return (true, false)  // 5% async
@@ -380,6 +404,33 @@ public let CodeGenerators: [CodeGenerator] = [
         // 50% chance to access a random element, increasing the chance of hole usage.
         if probability(0.5) {
             b.getElement(Int64.random(in: 0..<Int64(size)), of: array)
+        }
+    },
+
+    CodeGenerator("MapGenerator", produces: [.jsMap]) { b in
+        let constructor = b.createNamedVariable(forBuiltin: "Map")
+        b.hide(constructor)
+        let obj = b.construct(constructor)
+
+        for _ in 0..<Int.random(in: 1...5) {
+            let newMap = b.callMethod(
+                "set", on: obj, withArgs: [b.randomJsVariable(), b.randomJsVariable()])
+            // set() returns the Map itself; hide it so we don't end up with several variables
+            // pointing to the same object.
+            b.hide(newMap)
+        }
+    },
+
+    CodeGenerator("SetGenerator", produces: [.jsSet]) { b in
+        let constructor = b.createNamedVariable(forBuiltin: "Set")
+        b.hide(constructor)
+        let obj = b.construct(constructor)
+
+        for value in b.randomJsVariables(n: Int.random(in: 1...5)) {
+            let newSet = b.callMethod("add", on: obj, withArgs: [value])
+            // add() returns the Set itself; hide it so we don't end up with several variables
+            // pointing to the same object.
+            b.hide(newSet)
         }
     },
 
@@ -2196,6 +2247,29 @@ public let CodeGenerators: [CodeGenerator] = [
         b.void(val)
     },
 
+    makeIteratorGenerator("ArrayIteratorGenerator", .jsArray),
+    makeIteratorGenerator("MapIteratorGenerator", .jsMap),
+    makeIteratorGenerator("SetIteratorGenerator", .jsSet),
+
+    makeIteratorFromIterableGenerator("StringIteratorGenerator", .jsString),
+    makeIteratorFromIterableGenerator("IteratorFromIterableGenerator", .iterable()),
+
+    CodeGenerator("ManualIterationGenerator", inputs: .preferred(.jsIterator)) {
+        b, it in
+        let steps = Int.random(in: 1...5)
+        for _ in 0..<steps {
+            // Call either "next" or "return". Always guard the "return" calls, since not all
+            // iterators have "return".
+            withEqualProbability(
+                {
+                    b.callMethod("next", on: it, guard: probability(0.5))
+                },
+                {
+                    b.callMethod("return", on: it, guard: true)
+                })
+        }
+    },
+
     CodeGenerator("IteratorZipGenerator", inputs: .one) { b, val in
         // Create an iterable of iterables
         let iterable: Variable
@@ -3595,7 +3669,7 @@ public let CodeGenerators: [CodeGenerator] = [
                     obj.addMethod("next", with: .parameters(n: 0)) { _ in
                         b.unary(.PostDec, counter)
                         let done = b.compare(
-                            counter, with: b.loadInt(0), using: .equal)
+                            counter, with: b.loadInt(0), using: .lessThanOrEqual)
                         let result = b.buildObjectLiteral { obj in
                             obj.addProperty("done", as: done)
                             obj.addProperty("value", as: counter)
